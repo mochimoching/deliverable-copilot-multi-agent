@@ -29,6 +29,11 @@ harness/inputs/
 # 実行状態・中間生成物（成果物は outputs/ に移したものだけを残す）
 harness/runs/
 harness/runs-*/
+# 実行結果の保存先 outputs/run/{owner}/{repo}/{milestone}/{issue番号}/ のうち
+# 生ログと状態ファイルは追跡しない（成果物ファイルは追跡できる）
+outputs/run/**/logs/
+outputs/run/**/state.json
+outputs/run/**/run-log.jsonl
 # 生ログ（Copilot CLI の JSONL 出力）
 **/logs/
 stdout-*.jsonl

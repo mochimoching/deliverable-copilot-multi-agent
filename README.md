@@ -11,8 +11,8 @@ Copilot マルチエージェント環境の実装一式です。セットアッ
 | `docs/setup-guide.md` | **セットアップ手順**（事前確認→定義配置→VS Code試行→CLI導入→ハーネス配置→運用ルール→チェックリスト） |
 | `docs/harness-design.md` | ハーネス設計書（全12章・決定事項含む） |
 | `docs/ai-engineering-stages-report.pdf` | AIエンジニアリングの段階レポート（A4・11ページ） |
-| `outputs/run/` | 本実行の成果物（要約 final 21件＋翻訳 translated 21件＋state.json）。21件すべて検証通過 |
-| `outputs/run-aligned/` | ガイドライン準拠版の再実行成果物（要約 final 18件＋翻訳 translated 18件＋state.json）。ガイドライン全文をプロンプトに埋め込み、構成は「課題概要／原因／対応方針」、AI明示・#参照リンク化つき。残り3件（#5566・#5598・#5599）は予算ガード停止とタイトル形式のため未完了 |
+| `outputs/run/` | 実行結果の保存先。既定では `outputs/run/{fetch.owner}/{fetch.repo}/{fetch.milestone}/{issue番号}/` に件ごとの成果物が入り、状態（state.json）と呼び出し記録（run-log.jsonl）は milestone フォルダ直下に置かれる。直下に平置きの要約 final 21件＋翻訳 translated 21件＋state.json は、2026-11-18 の本実行の成果物（履歴。21件すべて検証通過） |
+| `outputs/run-aligned/` | ガイドライン準拠版の再実行成果物（履歴。要約 final 18件＋翻訳 translated 18件＋state.json）。ガイドライン全文をプロンプトに埋め込み、構成は「課題概要／原因／対応方針」、AI明示・#参照リンク化つき。残り3件（#5566・#5598・#5599）は予算ガード停止とタイトル形式のため未完了 |
 
 ## 実証結果の要点
 

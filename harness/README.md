@@ -20,15 +20,23 @@
 | `guidelines/` | 役割の基準になるガイドライン3本（TRANSLATION／SUMMARY／REVIEW）。同梱 |
 | `config.json` | モデル固定（claude-sonnet-5.5）、予算 warn 300 / stop 600、入力閾値、必須セクション、取得設定（`fetch`）、ガイドラインの場所（`guidelines_dir`、既定は同梱の `guidelines`）等 |
 | `inputs/` | 自前取得の保存先（`<repo>/<milestone>/<state>/current/markdown/` に `issues/` と `issues_diff/`） |
-| `runs/` | 実行状態と成果物（下記） |
+| `../outputs/run/` | 実行状態と成果物の保存先（下記） |
 
-## 実行状態と成果物（runs/）
+## 実行状態と成果物（outputs/run/{owner}/{repo}/{milestone}/）
 
-- `runs/state.json` — 件ごとの状態・役割ごとの成否と usage・検証結果・失敗理由。
+既定の保存先は、リポジトリルート（ハーネスフォルダの親）基準の
+`outputs/run/{fetch.owner}/{fetch.repo}/{fetch.milestone}/` です
+（owner/repo/milestone は `config.json` の `fetch` 節の値。対象ごとに
+状態と予算の累積が分かれます）。config の fetch にこれらが欠けている
+場合は、従来の `harness/runs/` にフォールバックします。`--runs-dir` の
+明示指定は上書きとして残り、指定時はハーネスフォルダ基準で解決します
+（実験用）。
+
+- `state.json`（保存先直下） — 件ごとの状態・役割ごとの成否と usage・検証結果・失敗理由。
   更新は一時ファイル経由の原子的置き換え。中断しても壊れません。
-- `runs/run-log.jsonl` — 呼び出し単位の追記型ログ（時刻・件・役割・credits・tokens・成否）。
+- `run-log.jsonl`（保存先直下） — 呼び出し単位の追記型ログ（時刻・件・役割・credits・tokens・成否）。
   予算ガードの集計はこの実測値だけを使います。
-- `runs/issue_<番号>/` — 件ごとの作業フォルダ。
+- `<issue番号>/` — 件ごとの作業フォルダ。
   `input_issue.md` / `input_diff.txt`（入力のコピー）、`translated.md`（全文翻訳）、
   `plan.md`、`draft.md`、`review.json`、`final.md`（最終成果物）、
   `logs/stdout-<役割>.jsonl`（生の JSONL。
@@ -45,7 +53,7 @@ python3 harness.py --items 5158,5514   # 件を指定
 python3 harness.py --fetch-only        # GitHub からの取得だけを行う
 python3 harness.py --fetch-only --fetch-numbers 5158,5570  # 番号指定で取得
 python3 harness.py --backfill-translate  # done 済みの件に翻訳だけ補完
-python3 harness.py --runs-dir runs-e2e   # 状態一式を別フォルダで実行
+python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
 ```
 
 ## 取得工程（fetcher.py）
@@ -180,8 +188,8 @@ closing diff（#5570 のみ diff なし。本文のみで要約します）。
 既存パイプライン（Claude Code版）の成果物は上書きしません
 （取得結果の突き合わせ検証でのみ参照しました）。
 
-ガイドライン準拠版の再実行は `runs-aligned/` で行いました（既存の
-`runs/` は変更していません）。結果は 18件 done／1件 failed
+ガイドライン準拠版の再実行は、当時の保存先 `runs-aligned/`
+（`--runs-dir` 指定）で行いました。結果は 18件 done／1件 failed
 （#5566：翻訳タイトル内のバッククォートが検証で落ち、リトライ後も
 解消せず）／2件未実施（#5598・#5599：予算ガード stop 600 に達したため
 開始せず）。消費は run-log 合計 609.80 credits（preflight 2回分を含む）。
