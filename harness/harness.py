@@ -8,8 +8,14 @@
 ハーネス内の guidelines/ にある TRANSLATION / SUMMARY / REVIEW の
 各ガイドライン）をプロンプトに全文埋め込んで渡す。AI明示と #参照の
 リンク化はモデルに任せず、ハーネスの決定的後処理で適用する。
-状態は runs/state.json（原子的更新）、呼び出し記録は runs/run-log.jsonl
-（追記型）に即時永続化し、中断・再起動からは state だけで再開できる。
+実行結果の保存先は、既定ではリポジトリルート（ハーネスフォルダの親）
+基準の outputs/run/{fetch.owner}/{fetch.repo}/{fetch.milestone}/ で、
+件ごとの成果物はその下の {issue番号}/ に入る。状態は保存先直下の
+state.json（原子的更新）、呼び出し記録は run-log.jsonl（追記型）に
+即時永続化し、中断・再起動からは state だけで再開できる。
+config の fetch に owner/repo/milestone が欠けている場合は、従来の
+harness/runs/ にフォールバックする。--runs-dir の明示指定は上書きと
+して残し、指定時はハーネスフォルダ基準で解決する。
 
 使い方:
     python3 harness.py                 # 残件をすべて実行（必要なら取得から）
@@ -21,7 +27,7 @@
     python3 harness.py --fetch-only --fetch-numbers 5158,5570  # 番号指定で取得
     python3 harness.py --backfill-translate  # done 済みの件に翻訳だけ補完
     python3 harness.py --retranslate-titles  # タイトルが未訳の件だけ翻訳を再実行
-    python3 harness.py --runs-dir runs-e2e   # 状態一式を別フォルダで実行
+    python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
 """
 from __future__ import annotations
 
@@ -41,6 +47,7 @@ import validate as V  # noqa: E402
 import fetcher  # noqa: E402
 from copilot_runner import run_copilot  # noqa: E402
 
+REPO_ROOT = os.path.dirname(HERE)
 RUNS_DIR = os.path.join(HERE, "runs")
 STATE_PATH = os.path.join(RUNS_DIR, "state.json")
 LOG_PATH = os.path.join(RUNS_DIR, "run-log.jsonl")
@@ -57,6 +64,21 @@ def now_iso() -> str:
 def load_config() -> dict:
     with open(CONFIG_PATH, encoding="utf-8") as f:
         return json.load(f)
+
+
+def default_runs_dir(cfg: dict) -> str:
+    """既定の保存先を解決する。
+
+    config の fetch に owner/repo/milestone が揃っていれば、リポジトリ
+    ルート（ハーネスフォルダの親）基準の
+    outputs/run/{owner}/{repo}/{milestone}/ を返す。欠けている場合は
+    従来の harness/runs/ にフォールバックする。
+    """
+    fetch = cfg.get("fetch") or {}
+    parts = [fetch.get("owner"), fetch.get("repo"), fetch.get("milestone")]
+    if all(isinstance(p, str) and p for p in parts):
+        return os.path.join(REPO_ROOT, "outputs", "run", *parts)
+    return os.path.join(HERE, "runs")
 
 
 def resolve_copilot_bin(cfg: dict) -> str:
@@ -492,7 +514,7 @@ def run_translator_step(cfg, state, num: int, workdir: str) -> bool:
 def process_item(cfg, state, num: int) -> None:
     key = str(num)
     base = fetcher.effective_input_base(cfg)
-    workdir = os.path.join(RUNS_DIR, f"issue_{num}")
+    workdir = os.path.join(RUNS_DIR, f"{num}")
     os.makedirs(workdir, exist_ok=True)
     rec = state["items"].setdefault(key, {
         "status": "pending", "roles": {}, "credits_total": 0.0,
@@ -816,7 +838,7 @@ def backfill_translate(cfg, state, args) -> int:
     """
     targets = []
     for key in sorted(state["items"], key=int):
-        wd = os.path.join(RUNS_DIR, f"issue_{key}")
+        wd = os.path.join(RUNS_DIR, f"{key}")
         if not os.path.exists(os.path.join(wd, "translated.md")):
             targets.append(int(key))
     if args.items:
@@ -844,7 +866,7 @@ def backfill_translate(cfg, state, args) -> int:
                   f"警告ライン {cfg['budget_warn_credits']} を超えました。続行します。")
         print(f"[{i}/{len(targets)}] issue #{num} 翻訳補完 "
               f"(補完実行の累積 {session:.2f} credits)")
-        wd = os.path.join(RUNS_DIR, f"issue_{num}")
+        wd = os.path.join(RUNS_DIR, f"{num}")
         try:
             ok = run_translator_step(cfg, state, num, wd)
         except FatalRun as e:
@@ -874,7 +896,7 @@ def retranslate_titles(cfg, state, args) -> int:
     """
     targets = []
     for key in sorted(state["items"], key=int):
-        wd = os.path.join(RUNS_DIR, f"issue_{key}")
+        wd = os.path.join(RUNS_DIR, f"{key}")
         tp = os.path.join(wd, "translated.md")
         ip = os.path.join(wd, "input_issue.md")
         if not (os.path.exists(tp) and os.path.exists(ip)):
@@ -910,7 +932,7 @@ def retranslate_titles(cfg, state, args) -> int:
                   f"警告ライン {cfg['budget_warn_credits']} を超えました。続行します。")
         print(f"[{i}/{len(targets)}] issue #{num} タイトル再翻訳 "
               f"(再実行の累積 {session:.2f} credits)")
-        wd = os.path.join(RUNS_DIR, f"issue_{num}")
+        wd = os.path.join(RUNS_DIR, f"{num}")
         tp = os.path.join(wd, "translated.md")
         bak = tp + ".pre-titlefix.bak"
         shutil.copyfile(tp, bak)
@@ -953,7 +975,9 @@ def main() -> int:
     ap.add_argument("--reset-failed", action="store_true")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--runs-dir", type=str, default=None,
-                    help="状態一式の置き場所（既定 runs）")
+                    help="保存先の明示指定（ハーネスフォルダ基準。既定は "
+                         "outputs/run/{fetch.owner}/{fetch.repo}/"
+                         "{fetch.milestone}/）")
     ap.add_argument("--fetch-only", action="store_true",
                     help="GitHub からの取得だけを行って終了する")
     ap.add_argument("--force-fetch", action="store_true",
@@ -970,8 +994,10 @@ def main() -> int:
     cfg["copilot_bin"] = resolve_copilot_bin(cfg)
     if args.runs_dir:
         RUNS_DIR = os.path.join(HERE, args.runs_dir)
-        STATE_PATH = os.path.join(RUNS_DIR, "state.json")
-        LOG_PATH = os.path.join(RUNS_DIR, "run-log.jsonl")
+    else:
+        RUNS_DIR = default_runs_dir(cfg)
+    STATE_PATH = os.path.join(RUNS_DIR, "state.json")
+    LOG_PATH = os.path.join(RUNS_DIR, "run-log.jsonl")
     os.makedirs(RUNS_DIR, exist_ok=True)
 
     if args.fetch_only:
@@ -1029,7 +1055,7 @@ def main() -> int:
     if args.reset_failed:
         for key, rec in state["items"].items():
             if rec.get("status") == "failed":
-                wd = os.path.join(RUNS_DIR, f"issue_{key}")
+                wd = os.path.join(RUNS_DIR, f"{key}")
                 if os.path.exists(os.path.join(wd, "review.json")):
                     rec["status"] = "reviewed"
                 elif os.path.exists(os.path.join(wd, "draft.md")):

@@ -53,6 +53,7 @@ harness.py（進行役）
 
 ## 5. 状態管理と再開
 
+- 保存先：既定ではリポジトリルート（ハーネスフォルダの親）基準の `outputs/run/{fetch.owner}/{fetch.repo}/{fetch.milestone}/` で、件ごとの成果物はその下の `{issue番号}/` に入る。`state.json` と `run-log.jsonl` は保存先直下。config の fetch に owner/repo/milestone が欠けている場合は従来の `harness/runs/` にフォールバックし、`--runs-dir` の明示指定（ハーネスフォルダ基準）は上書きとして使える。
 - `state.json`：件ごとの状態、役割ごとの成否・usage・所要時間、成果物パス、検証結果、失敗理由。更新は「一時ファイルに書いてから置き換える」原子的更新にする（再起動で壊れないため）。
 - `run-log.jsonl`：呼び出し単位の追記型ログ（時刻、件、役割、モデル、credits、tokens、成否）。クレジット集計と事後分析の元データ。
 - 再開：起動時に state.json を読み、`done` の件はスキップし、途中状態の件は最後に成功した役割の次から再開する。二重実行・二重消費を避けるため、再開時に対象と残件数を表示する。
