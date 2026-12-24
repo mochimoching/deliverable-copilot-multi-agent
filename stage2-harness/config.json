@@ -3,7 +3,7 @@
  "budget_warn_credits": 300,
  "bug_section": "バグの発生タイミング",
  "call_timeout_sec": 900,
- "copilot_bin": "/home/hatch/.local/bin/copilot",
+ "copilot_bin": "copilot",
  "diff_change_warn_ratio": 0.6,
  "diff_max_chars": 60000,
  "exclude_issues": [

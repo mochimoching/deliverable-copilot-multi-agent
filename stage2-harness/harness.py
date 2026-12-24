@@ -59,6 +59,26 @@ def load_config() -> dict:
         return json.load(f)
 
 
+def resolve_copilot_bin(cfg: dict) -> str:
+    """config の copilot_bin を実行可能なパスに解決する。
+
+    既定値は "copilot"（PATH 経由）。PATH にない環境では、よくある導入先
+    ~/.local/bin/copilot を探し、見つかればそれを使う。絶対パス指定の
+    場合はそのまま使う。どれにも当てはまらなければ設定値を返し、呼び出し
+    時のエラーに任せる。
+    """
+    configured = cfg.get("copilot_bin") or "copilot"
+    if os.sep in configured and os.path.isfile(configured):
+        return configured
+    found = shutil.which(configured)
+    if found:
+        return found
+    fallback = os.path.expanduser("~/.local/bin/copilot")
+    if os.path.isfile(fallback):
+        return fallback
+    return configured
+
+
 def load_state(cfg: dict) -> dict:
     if os.path.exists(STATE_PATH):
         with open(STATE_PATH, encoding="utf-8") as f:
@@ -947,6 +967,7 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = load_config()
+    cfg["copilot_bin"] = resolve_copilot_bin(cfg)
     if args.runs_dir:
         RUNS_DIR = os.path.join(HERE, args.runs_dir)
         STATE_PATH = os.path.join(RUNS_DIR, "state.json")
