@@ -44,6 +44,10 @@
 
 ## 使い方
 
+コマンド例は Linux（`python3`）で書いています。Windows では `python3` を
+`python` に読み替えてください（PowerShell で実行。Windows 手順は未検証で、
+詳細と環境変数の設定方法は `../docs/setup-guide.md` を参照）。
+
 ```bash
 cd harness
 python3 harness.py --status     # 進捗と累積クレジットの確認（呼び出しなし）
@@ -61,7 +65,10 @@ python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行�
 - 取得は同梱の `github_client.py`（標準ライブラリのみ）で行い、
   外部のプロジェクトには依存しません。認証は2経路あります。
   - **本線：環境変数 `GITHUB_TOKEN`**（Personal Access Token）を
-    Authorization ヘッダで送ります。これだけで自己完結します。
+    Authorization ヘッダで送ります。これだけで自己完結します。設定は
+    実行するターミナルで、Linux：`export GITHUB_TOKEN=<トークン>`、
+    Windows PowerShell：`$env:GITHUB_TOKEN = "<トークン>"`（永続化の方法は
+    `../docs/setup-guide.md` 手順D参照）。
   - **フォールバック：`GITHUB_TOKEN` が未設定の場合のみ**、Muse
     環境専用の経路（custom.github コネクタの dynamic_credentials
     サロゲート経由）を使います。他の環境では使えないので、その場合は

@@ -1,6 +1,6 @@
 # 成果物一式 — Copilot マルチエージェント環境（2026-11-18）
 
-Copilot マルチエージェント環境の実装一式です。セットアップは `docs/setup-guide.md` の手順に従ってください。
+Copilot マルチエージェント環境の実装一式です。セットアップは `docs/setup-guide.md` の手順に従ってください。対応 OS は Linux と Windows です（実機確認済みは Linux のみで、Windows 手順は未検証。OS 別のコマンド・設定方法は setup-guide に分けて記載しています）。
 
 ## 構成
 
