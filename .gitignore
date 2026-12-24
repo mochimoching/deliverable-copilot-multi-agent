@@ -25,10 +25,10 @@ venv/
 
 # ---- ハーネスの実行時生成物（再実行で作り直せるもの） ----
 # 取得した入力一式（fetcher が GitHub から再取得できる）
-stage2-harness/inputs/
+harness/inputs/
 # 実行状態・中間生成物（成果物は outputs/ に移したものだけを残す）
-stage2-harness/runs/
-stage2-harness/runs-*/
+harness/runs/
+harness/runs-*/
 # 生ログ（Copilot CLI の JSONL 出力）
 **/logs/
 stdout-*.jsonl

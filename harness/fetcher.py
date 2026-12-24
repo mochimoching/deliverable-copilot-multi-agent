@@ -1,4 +1,4 @@
-"""GitHub issue 取得担当（第2段階ハーネス）。
+"""GitHub issue 取得担当（ハーネス）。
 
 取得は同梱の github_client.py（標準ライブラリのみ）で行い、外部の
 プロジェクトには依存しない。認証は環境変数 GITHUB_TOKEN が本線で、

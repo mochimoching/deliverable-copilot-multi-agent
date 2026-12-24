@@ -1,6 +1,6 @@
-"""第2段階ハーネス — 進行役。
+"""ハーネス — 進行役。
 
-設計書（stage2-harness-design.md）に基づく実装。
+設計書（docs/harness-design.md）に基づく実装。
 取得（fetcher.py）→ translator → planner → writer → reviewer → fixer を
 件ごとに新規プロセスで直列に回し、決定的検証（validate.py）を通った
 件だけを done にする一気通貫の基盤。
