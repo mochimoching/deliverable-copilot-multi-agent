@@ -1,4 +1,4 @@
-"""Copilot CLI 呼び出し担当（第2段階ハーネス）。
+"""Copilot CLI 呼び出し担当（ハーネス）。
 
 `copilot -p --agent <役割> --model <固定モデル> --output-format json` を
 新規プロセスで実行し、JSONL イベント列から最終応答テキスト・usage

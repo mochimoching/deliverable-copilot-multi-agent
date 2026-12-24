@@ -1,6 +1,6 @@
-# 第2段階ハーネス — 薄い自作ハーネス（Copilot CLI バッチ実行基盤）
+# ハーネス — 薄い自作ハーネス（Copilot CLI バッチ実行基盤）
 
-設計書 `../stage2-harness-design.md` に基づく実装です。
+設計書 `../docs/harness-design.md` に基づく実装です。
 **取得 → 翻訳 → 計画 → 執筆 → レビュー → 修正 → 検証** を Copilot で
 一気通貫に回す基盤で、取得は GitHub API（認証済み経路）、以降の5役割
 （translator → planner → writer → reviewer → fixer）は件ごとに新規
@@ -37,7 +37,7 @@
 ## 使い方
 
 ```bash
-cd stage2-harness
+cd harness
 python3 harness.py --status     # 進捗と累積クレジットの確認（呼び出しなし）
 python3 harness.py --limit 2    # 先頭2件だけ実行（小規模確認）
 python3 harness.py              # 残件をすべて実行（必要なら取得から）
@@ -173,7 +173,7 @@ reviewer が `verdict: "pass"` を返しながら issues を残すことがあ�
 
 ## 題材（初期）
 
-spring-batch 6.1.0-RC1 の closed issue のうち、第1段階試行済みの
+spring-batch 6.1.0-RC1 の closed issue のうち、試行済みの
 #3757・#4169・#4804 を除く21件。要約の想定読者は Spring Batch を
 業務で2〜3年使う中堅エンジニア。入力は自前取得した原文 issue と
 closing diff（#5570 のみ diff なし。本文のみで要約します）。
