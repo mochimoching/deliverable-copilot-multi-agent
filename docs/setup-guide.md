@@ -7,8 +7,8 @@
 
 ## 0. 構成要素と必要なもの
 
-- エージェント定義4ファイル（`.github/agents/` の planner／writer／reviewer／fixer）
-- ハーネス一式（`harness.py`／`copilot_runner.py`／`validate.py`／`config.json`）
+- エージェント定義5ファイル（`.github/agents/` の translator／planner／writer／reviewer／fixer）
+- ハーネス一式（`harness/` の harness.py／fetcher.py／github_client.py／copilot_runner.py／validate.py／config.json／guidelines/）
 - 必要なもの：Copilot のシートが割り当てられた GitHub アカウント、VS Code（対話型）、Copilot CLI（バッチ実行）、Python 3（バッチ実行）、Git。Copilot CLI を npm 経由で入れる場合は Node.js も必要です
 - Python のコマンド名は OS で異なります。Linux は `python3`、Windows は通常 `python` です（以下、実行例は両方を併記します）
 
@@ -22,7 +22,8 @@
 
 ## 2. 手順A：エージェント定義の配置
 
-1. 対象リポジトリに `.github/agents/` フォルダを作り、定義4ファイルをコピーする。
+1. 対象リポジトリに `.github/agents/` フォルダを作り、定義5ファイルをコピーする。
+   - `translator.agent.md`（全文翻訳のみ。要約・省略はしない）
    - `planner.agent.md`（計画のみ。読み取り・検索だけ）
    - `writer.agent.md`（計画に沿った実装・執筆）
    - `reviewer.agent.md`（JSON の修正指示だけを返す。読み取り・検索だけ）
@@ -92,7 +93,7 @@
 ## 8. チェックリスト（実施したらチェック）
 
 - [ ] 対象アカウントでログイン・対象リポジトリへアクセスできる
-- [ ] `.github/agents/` に定義4ファイルを配置した
+- [ ] `.github/agents/` に定義5ファイルを配置した
 - [ ] VS Code で4エージェントが選択でき、handoffs の挙動を確認した
 - [ ] 対話型の試行1件目を完走し、記録を残した
 - [ ] CLI を導入し、実呼び出しの疎通と利用可能モデルを確認した
