@@ -89,6 +89,8 @@ python harness.py --limit 2
 | 消費が想定より速い | 入力サイズが主因になりやすい（大きい件では単価が2倍近くになることがある）。入力を小さく分ける、予算ガードの stop を下げる |
 | ログインが外れている | 表示上の有効期限でなく実呼び出しで確認し、再ログインする |
 | Windows でハーネスから copilot を起動できない（未検証） | npm シム（copilot.cmd）経由が原因の可能性。copilot_bin に実パスを書いて試す。解消したらこの行と冒頭の未検証注記を更新する |
+| 事前確認で「Classic Personal Access Tokens (ghp_) are not supported by Copilot」 | 取得用 GITHUB_TOKEN が CLI に渡り、保存済みログインより優先されたため。修正版では CLI 起動時に自動で除外される。旧版の回避策：`--fetch-only` で取得後に環境変数 GITHUB_TOKEN を外して実行する |
+| UnicodeDecodeError（'cp932' codec can't decode） | 日本語 Windows で CLI 出力を cp932 復号していたため。修正版で UTF-8 指定に解消。旧版の回避策：環境変数 PYTHONUTF8=1 を設定して実行する |
 
 ## 共通：チェックリスト
 - [ ] 対象アカウントでログイン・対象リポジトリへアクセスできる

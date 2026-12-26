@@ -9,6 +9,7 @@ credits は session.usage_checkpoint イベントの totalNanoAiu / 1e9。
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -126,10 +127,21 @@ def run_copilot(
     for rule in deny_tools:
         cmd += ["--deny-tool", rule]
 
+    # 取得用 GITHUB_TOKEN / GH_TOKEN（classic PAT 等）を CLI に渡さない。
+    # CLI は環境変数のトークンを保存済みログインより優先し、classic PAT は
+    # Copilot 認証に使えず事前確認が失敗するため。親プロセスの環境は変えない
+    # （取得側 github_client は従来どおり GITHUB_TOKEN を使う）。
+    env = dict(os.environ)
+    env.pop("GITHUB_TOKEN", None)
+    env.pop("GH_TOKEN", None)
+
     started = time.time()
     try:
+        # encoding 未指定だと日本語 Windows で cp932 復号になり、UTF-8 の
+        # 日本語 JSONL で UnicodeDecodeError が credits 消費後に起きうる。
         proc = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+            cmd, cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", env=env, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return CallResult(ok=False, seconds=time.time() - started,
