@@ -29,7 +29,7 @@
 harness.py（進行役）
   ├─ 対象リスト読み込み／状態の復元（state.json）
   ├─ 件ごとに作業フォルダを用意し、役割を順に呼ぶ（直列が既定）
-  ├─ copilot_runner.py … copilot -p --agent <役割> --model <固定モデル> --output-format json を新規プロセスで実行
+  ├─ copilot_runner.py … copilot --agent <役割> --model <固定モデル> --output-format json を新規プロセスで実行（プロンプトは標準入力）
   │     返り値：最終応答テキスト、usage（credits／tokens）、所要時間、成否
   ├─ validate.py … 決定的検証（第6章）。不合格は理由つきで記録
   └─ 予算ガード … 累積クレジットを監視し、warn／stop で制御（第7章）
