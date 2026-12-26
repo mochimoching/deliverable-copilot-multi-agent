@@ -68,7 +68,7 @@ python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行�
     Authorization ヘッダで送ります。これだけで自己完結します。設定は
     実行するターミナルで、Linux：`export GITHUB_TOKEN=<トークン>`、
     Windows PowerShell：`$env:GITHUB_TOKEN = "<トークン>"`（永続化の方法は
-    `../docs/setup-guide.md` 手順D参照）。
+    `../docs/setup-guide.md` の各 OS 手順4参照）。
   - **フォールバック：`GITHUB_TOKEN` が未設定の場合のみ**、Muse
     環境専用の経路（custom.github コネクタの dynamic_credentials
     サロゲート経由）を使います。他の環境では使えないので、その場合は
