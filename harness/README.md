@@ -4,8 +4,8 @@
 **取得 → 翻訳 → 計画 → 執筆 → レビュー → 修正 → 検証** を Copilot で
 一気通貫に回す基盤で、取得は GitHub API（認証済み経路）、以降の5役割
 （translator → planner → writer → reviewer → fixer）は件ごとに新規
-プロセス（`copilot -p --agent <役割> --model claude-sonnet-5.5
---output-format json`）で直列に回し、決定的検証（validate.py）を通った
+プロセス（`copilot --agent <役割> --model claude-sonnet-5.5
+--output-format json`、プロンプトは標準入力）で直列に回し、決定的検証（validate.py）を通った
 件だけを成果物にします。
 
 ## ファイル

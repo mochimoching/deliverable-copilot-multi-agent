@@ -1,7 +1,8 @@
 """Copilot CLI 呼び出し担当（ハーネス）。
 
-`copilot -p --agent <役割> --model <固定モデル> --output-format json` を
-新規プロセスで実行し、JSONL イベント列から最終応答テキスト・usage
+`copilot --agent <役割> --model <固定モデル> --output-format json` を
+新規プロセスで実行し（プロンプトは標準入力で渡す）、JSONL イベント列から
+最終応答テキスト・usage
 （credits / tokens）・変更ファイル・成否を分離して返す。
 
 credits は session.usage_checkpoint イベントの totalNanoAiu / 1e9。
@@ -113,8 +114,13 @@ def run_copilot(
     timeout: int = 900,
     raw_log_path: str | None = None,
 ) -> CallResult:
+    # プロンプトは引数（-p）でなく標準入力で渡す。指示文＋ガイドライン
+    # 全文で約11KB・改行や引用符を含むため、Windows で npm シム
+    # （copilot.cmd）経由になると cmd.exe のコマンドライン解析で引数が
+    # 壊れ、後続オプションまで巻き込まれる（2026-12-26 実測）。stdin
+    # パイプは公式サポートの渡し方で、-p 併用時は無視されるため付けない。
     cmd = [
-        copilot_bin, "-p", prompt,
+        copilot_bin,
         "--model", model,
         "--output-format", "json",
         "--no-ask-user",
@@ -140,7 +146,7 @@ def run_copilot(
         # encoding 未指定だと日本語 Windows で cp932 復号になり、UTF-8 の
         # 日本語 JSONL で UnicodeDecodeError が credits 消費後に起きうる。
         proc = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True,
+            cmd, cwd=cwd, input=prompt, capture_output=True, text=True,
             encoding="utf-8", errors="replace", env=env, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
