@@ -1,0 +1,53 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "must",
+      "location": "「## 課題概要」冒頭の文「デフォルト設定の `JacksonExecutionContextStringSerializer` を使うと」",
+      "reason": "「デフォルト設定の」が、「Spring Batch の初期設定のまま使っている場合」とも「このクラスを引数なしコンストラクタで生成した場合」とも読める。引数なしコンストラクタの話だと分かるのは「対応方針」に入ってからなので、読者は冒頭で自分のバッチが対象かどうかを判断できない。",
+      "fix": "冒頭の文を「`JacksonExecutionContextStringSerializer` を引数なしコンストラクタで生成して（Jackson の設定を変えずに）使うと」という条件に書き換える。その直後に、「自分のジョブリポジトリの設定でこのクラスを使っていて、かつ `ZonedDateTime` / `OffsetDateTime` を `ExecutionContext` に保存している場合が対象」という1文を加える。"
+    },
+    {
+      "severity": "should",
+      "location": "「## 原因」の表、「読み込み時」の行（`DateTimeFeature.ADJUST_DATES_TO_CONTEXT_TIME_ZONE`）",
+      "reason": "設定名の「CONTEXT」の説明がなく、直前まで `ExecutionContext` の話をしているため、読者は `ExecutionContext` のタイムゾーンのことだと誤解しやすい。なぜ調整先が UTC なのかも分からない。",
+      "fix": "表の直後に補足を1〜2文入れる。内容は「ここでの CONTEXT は `ExecutionContext` ではなく、Jackson がデシリアライズ時に使うコンテキストを指す。そのタイムゾーンは、特に設定しなければ UTC なので、読み込んだ値が UTC にそろえられる」とする。"
+    },
+    {
+      "severity": "should",
+      "location": "「利用者への影響と注意点」の「独自の `JsonMapper.Builder` をコンストラクタに渡している場合」",
+      "reason": "「自分の設定を確認してください」で終わっており、何を確認し、問題があればどう直すかが分からない。バージョンを上げても自動では直らない利用者なので、具体的な対処が最も必要な箇所である。",
+      "fix": "末尾の「同じ問題が起きないか、自分の設定を確認してください」を、「渡しているビルダーで `WRITE_DATES_WITH_ZONE_ID` が有効、`ADJUST_DATES_TO_CONTEXT_TIME_ZONE` が無効になっているかを確認し、なっていなければ上のコードと同じ2行を自分のビルダーに追加してください」に置き換える。"
+    },
+    {
+      "severity": "should",
+      "location": "「利用者への影響と注意点」の「修正前に保存したデータがある場合」",
+      "reason": "「地域は復元できません」だけでは、修正前に失敗したジョブをアップグレード後に再起動したとき、何が起きるのかを読者が想像しにくい。",
+      "fix": "「地域は書き込まれていないため復元できません」の後に、具体例を1文加える。例:「たとえば `10:15:30+01:00[Europe/Paris]` は `+01:00` の値として戻るため、`getHour()` の結果は保存時と同じになりますが、元の値との `equals()` は等しくなりません」。"
+    },
+    {
+      "severity": "should",
+      "location": "「前提知識の補足」の1項目目「`ExecutionContext`: ジョブやステップの途中経過を…」",
+      "reason": "Spring Batch を2〜3年使っている読者なら知っている基本概念であり、本題に入る前の余分な説明になっている。",
+      "fix": "`ExecutionContext` の項目を削除し、`JacksonExecutionContextStringSerializer` と、`ZonedDateTime` / `OffsetDateTime` の違いの2項目だけを残す。"
+    },
+    {
+      "severity": "should",
+      "location": "「## 対応方針」の段落「**issue 本文と diff の照合**: …齟齬はありません。」",
+      "reason": "要約の作成過程での確認結果であり、読者の業務判断には役立たない。「照合」「齟齬」という硬い言葉も、読む流れを止めている。",
+      "fix": "この段落を丸ごと削除する。"
+    },
+    {
+      "severity": "should",
+      "location": "「## 課題概要」の「ゾーンの情報が失われるため」、および全体の「ゾーン」「地域」「ゾーン ID」の使い分け",
+      "reason": "同じものを「地域」「ゾーン ID」「ゾーン」と呼び分けている箇所がある。さらに、`OffsetDateTime` はゾーンを持たないと説明した後で「ゾーンの情報が失われる」とまとめているため、`OffsetDateTime` では何が失われるのかが分かりにくい。",
+      "fix": "`Europe/Paris` を指す語は「ゾーン ID」に統一し、「地域」と書いている箇所（図の注記、原因の表と直後の文、対応方針の表、注意点）を置き換える。「ゾーンの情報が失われるため」は、「元のゾーン ID やオフセットが失われるため」に直す。"
+    },
+    {
+      "severity": "nit",
+      "location": "「## 課題概要」の「実行コンテキストに保存した」と「たとえば、コンテキストに保存した日時から」",
+      "reason": "同じ対象を「実行コンテキスト」「コンテキスト」「`ExecutionContext`」の3通りで書いており、訳語が揺れている。Jackson 側のコンテキストとも紛らわしい。",
+      "fix": "2か所とも「`ExecutionContext` に保存した」に直し、表記を `ExecutionContext` に統一する。"
+    }
+  ]
+}

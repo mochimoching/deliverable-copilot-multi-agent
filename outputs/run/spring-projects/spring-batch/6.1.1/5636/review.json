@@ -1,0 +1,65 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "must",
+      "location": "対応方針 > 業務への影響 の1つ目の箇条書き（「これらのシリアライザーを使い、」）",
+      "reason": "自分のジョブが該当するかを確かめる方法が書かれていない。シリアライザーを意識して設定した覚えのない読者は、影響の有無を判断できず、ここで止まってしまう。",
+      "fix": "この箇条書きを「確認すること」と「該当した場合の対応」の2項目に分ける。前者には、(1) `JobRepository` の設定で `JacksonExecutionContextStringSerializer` か `Jackson2ExecutionContextStringSerializer` を指定しているか、(2) `ExecutionContext` への `put` で配列を渡している箇所があるか、の2点を書く。後者には、修正版（マイルストーンは 6.1.1）への更新と、途中で失敗させてから再起動するテストの実施を書く。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針 > 業務への影響 の2つ目の箇条書き（「信頼されない型の配列は、」）",
+      "reason": "「注意してください」で終わっており、独自クラスの配列を保存している読者が次に何をすればよいか分からない。",
+      "fix": "「注意してください」を具体的な行動に置き換える。例として「`String[]` など信頼済みの型の配列に変換してから保存する」を挙げ、修正版でも再起動テストで読み戻しを確認するよう1文で添える。"
+    },
+    {
+      "severity": "should",
+      "location": "原因 の箇条書き2点と、対応方針 > 修正前後の比較 の表",
+      "reason": "「信頼済みの型」の範囲が `java.lang.` と `java.util.` の例示だけで、`LocalDate[]` や `BigDecimal[]` など業務でよく使う配列が修正後に読み戻せるかを判断できない。",
+      "fix": "比較表の直後に、`JacksonExecutionContextStringSerializer` が許可するプレフィックスを diff の `TRUSTED_TYPE_PREFIXES` から1文で列挙する（`java.util.`、`java.sql.`、`java.lang.`、`java.math.`、`java.time.`、`java.net.`、`javax.xml.namespace.QName`、`org.springframework.batch.`）。あわせて、`Jackson2ExecutionContextStringSerializer` はプレフィックスではなくクラス名の固定セットで判定するため、範囲が同じとは限らないことも書く。"
+    },
+    {
+      "severity": "should",
+      "location": "課題概要 > シリアライザーごとの違い の表（「使用する Jackson のパッケージ」列）",
+      "reason": "`tools.jackson` と `com.fasterxml.jackson` というパッケージ名だけでは、Jackson 3 と Jackson 2 の違いだと気づけない読者がいる。自分のプロジェクトがどちらの行に当たるかも分かりにくい。",
+      "fix": "列名を「対応する Jackson」に変え、セルを「Jackson 3（`tools.jackson`）」「Jackson 2（`com.fasterxml.jackson`）」とする。"
+    },
+    {
+      "severity": "should",
+      "location": "課題概要 > シリアライザーごとの違い の「許可判定の方式」列と、原因 の箇条書き2点",
+      "reason": "プレフィックス照合と固定セット照合の説明が、表と「原因」で繰り返されている。原因を読む前に判定方式が出てくるため、表の時点では意味もつかみにくい。",
+      "fix": "表から「許可判定の方式」列を削除し、判定方式の説明は「原因」の箇条書きだけに残す。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針 > 変更内容 の箇条書き2点",
+      "reason": "定数へのまとめ、`createPolymorphicTypeValidator`、`typeFromId` など、diff の実装の説明が中心になっている。利用者にとっての意味が読み取りにくい。",
+      "fix": "`createPolymorphicTypeValidator` と `typeFromId` への言及を削り、各項目を「何が読み戻せるようになったか」を主語にした1文に縮める。「プレフィックスの内容自体は変わっていません」は、「配列以外の型の許可範囲は変わらない」という利用者向けの表現にして残す。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針 > 業務への影響 の3つ目の箇条書き（「変更されたのは読み込み時の許可判定だけで、」）",
+      "reason": "修正前に失敗したジョブを、更新後にそのまま再起動できるかは運用上とくに知りたい点だが、長い一文の途中に埋もれている。",
+      "fix": "文を3つに分け、結論を先頭に置く。順序は「修正前に保存された配列入りの `ExecutionContext` も、修正版で読み戻せると推測される」「書き込み処理が変わっていないため」「ただし直接確認するテストは diff にないので、本番の再起動前に検証環境で確認する」とする。"
+    },
+    {
+      "severity": "nit",
+      "location": "課題概要 > 前提知識の補足 の1つ目（「`ExecutionContext` の保存と読み戻し」）",
+      "reason": "「途中経過を保持するキーと値の入れ物」は、Spring Batch を2〜3年使う読者には既知の説明である。",
+      "fix": "1文目の定義を削り、「シリアライズして保存され、再起動時やステップ実行の再読み込み時に読み戻される」という2文目だけを残す。"
+    },
+    {
+      "severity": "nit",
+      "location": "対応方針 > issue 本文と diff の整合性",
+      "reason": "「齟齬は見当たりません」は要約作成側の確認結果で、読者の業務判断には使われない。多次元配列と拒否テストの話も、変更内容や比較表と重複している。",
+      "fix": "執筆ガイドラインで必須とされていなければこの見出しごと削除する。必須の場合は「修正方針は issue の提案どおり。多次元配列への対応は diff で追加された」の2文に縮める。"
+    },
+    {
+      "severity": "nit",
+      "location": "文書全体の「許可判定」「信頼判定」と、「`ExecutionContext`」「コンテキスト」",
+      "reason": "同じものを指す語が揺れており、別の処理や別の対象に見えるおそれがある。",
+      "fix": "変更内容の「信頼判定」を「許可判定」に統一し、本文と図の「コンテキスト」を「`ExecutionContext`」に統一する（図中ではバッククォートなしでよい）。"
+    }
+  ]
+}

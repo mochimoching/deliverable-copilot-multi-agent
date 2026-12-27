@@ -1,0 +1,72 @@
+Issue #5643: JacksonExecutionContextStringSerializer loses the time zone of ZonedDateTime and OffsetDateTime values
+Reference: PR #5644 (2026-11-04T01:43:39Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5644
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/JacksonExecutionContextStringSerializer.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/JacksonExecutionContextStringSerializer.java
+index a6950d60fa..1fa76dbb41 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/JacksonExecutionContextStringSerializer.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/JacksonExecutionContextStringSerializer.java
+@@ -23,6 +23,7 @@
+ 
+ import com.fasterxml.jackson.annotation.JsonIgnore;
+ import tools.jackson.core.type.TypeReference;
++import tools.jackson.databind.cfg.DateTimeFeature;
+ import tools.jackson.databind.json.JsonMapper;
+ import tools.jackson.databind.jsontype.BasicPolymorphicTypeValidator;
+ import tools.jackson.databind.jsontype.PolymorphicTypeValidator;
+@@ -64,7 +65,9 @@ public class JacksonExecutionContextStringSerializer implements ExecutionContext
+ 	 * deserialized).
+ 	 */
+ 	public JacksonExecutionContextStringSerializer() {
+-		this(JsonMapper.builder());
++		this(JsonMapper.builder()
++			.enable(DateTimeFeature.WRITE_DATES_WITH_ZONE_ID)
++			.disable(DateTimeFeature.ADJUST_DATES_TO_CONTEXT_TIME_ZONE));
+ 	}
+ 
+ 	/**
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/dao/JacksonExecutionContextStringSerializerTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/dao/JacksonExecutionContextStringSerializerTests.java
+index 2a5431bf7a..690938b305 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/dao/JacksonExecutionContextStringSerializerTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/dao/JacksonExecutionContextStringSerializerTests.java
+@@ -23,6 +23,10 @@
+ import java.sql.Timestamp;
+ import java.time.Instant;
+ import java.time.LocalDate;
++import java.time.OffsetDateTime;
++import java.time.ZoneId;
++import java.time.ZoneOffset;
++import java.time.ZonedDateTime;
+ import java.util.HashMap;
+ import java.util.Map;
+ 
+@@ -103,6 +107,27 @@ void testJavaTimeLocalDateSerialization() throws IOException {
+ 		assertEquals(now, deserializedNow);
+ 	}
+ 
++	@Test
++	void testJavaTimeZonedAndOffsetDateTimeSerialization() throws IOException {
++		// given
++		JacksonExecutionContextStringSerializer serializer = new JacksonExecutionContextStringSerializer();
++		Map<String, Object> map = new HashMap<>();
++		ZonedDateTime zonedDateTime = ZonedDateTime.of(2026, 11, 4, 10, 15, 30, 0, ZoneId.of("Europe/Paris"));
++		OffsetDateTime offsetDateTime = OffsetDateTime.of(2026, 11, 4, 10, 15, 30, 0, ZoneOffset.ofHours(5));
++		map.put("zonedDateTime", zonedDateTime);
++		map.put("offsetDateTime", offsetDateTime);
++
++		// when
++		ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
++		serializer.serialize(map, outputStream);
++		InputStream inputStream = new ByteArrayInputStream(outputStream.toByteArray());
++		Map<String, Object> deserializedContext = serializer.deserialize(inputStream);
++
++		// then
++		assertEquals(zonedDateTime, deserializedContext.get("zonedDateTime"));
++		assertEquals(offsetDateTime, deserializedContext.get("offsetDateTime"));
++	}
++
+ 	@Test
+ 	void testQNameSerialization() throws IOException {
+ 		// given
+

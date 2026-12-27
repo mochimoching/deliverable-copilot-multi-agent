@@ -1,0 +1,19 @@
+Issue #5538: Documentation request: expand the SPI acronym when it is introduced
+Reference: PR #5551 (2026-09-24T15:32:18Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5551
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/scalability.adoc b/spring-batch-docs/modules/ROOT/pages/scalability.adoc
+index bd27328d5a..5909c2217d 100644
+--- a/spring-batch-docs/modules/ROOT/pages/scalability.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/scalability.adoc
+@@ -302,7 +302,7 @@ for more detail.
+ [[partitioning]]
+ == Partitioning
+ 
+-Spring Batch also provides an SPI for partitioning a `Step` execution and executing it
++Spring Batch also provides a Service Provider Interface (SPI) for partitioning a `Step` execution and executing it
+ remotely. In this case, the remote participants are `Step` instances that could just as
+ easily have been configured and used for local processing. The following image shows the
+ pattern:
+
