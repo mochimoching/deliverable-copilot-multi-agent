@@ -16,6 +16,8 @@
 | `fetcher.py` | GitHub からの issue 取得。同梱の `github_client.py` で取得し、`inputs/` に保存する |
 | `github_client.py` | GitHub API クライアント（標準ライブラリのみ）。認証は環境変数 `GITHUB_TOKEN` が本線（後述） |
 | `copilot_runner.py` | Copilot CLI 呼び出しと JSONL 解析（最終応答・credits・tokens の分離） |
+| `claude_runner.py` | Claude Code 呼び出しと JSON 解析（最終応答・USD 換算コスト・tokens の分離。#51） |
+| `backends.py` | AI サービス（copilot／claude）の定義、モデル・予算の解決、run-log のサービス別累計（#51） |
 | `webui.py` | 要約状況確認・実行指示 Web UI（標準ライブラリのみ、127.0.0.1 専用）。一覧・成果物参照・未要約／失敗の選択実行。実行は `harness.py --items ...` を子プロセスで起動する（後述） |
 | `validate.py` | 決定的検証8項目（JSONスキーマ、必須セクション、見出し前混入ガード、識別子、計画契約、権限逸脱ほか）＋翻訳検証＋後処理（AI明示・#参照リンク化） |
 | `guidelines/` | 役割の基準になるガイドライン3本（TRANSLATION／SUMMARY／REVIEW）。同梱 |
@@ -36,7 +38,7 @@
 
 - `state.json`（保存先直下） — 件ごとの状態・役割ごとの成否と usage・検証結果・失敗理由。
   更新は一時ファイル経由の原子的置き換え。中断しても壊れません。
-- `run-log.jsonl`（保存先直下） — 呼び出し単位の追記型ログ（時刻・件・役割・credits・tokens・成否）。
+- `run-log.jsonl`（保存先直下） — 呼び出し単位の追記型ログ（時刻・件・役割・AI サービス・単位・コスト・tokens・成否）。
   予算ガードの集計はこの実測値だけを使います。
 - `<issue番号>/` — 件ごとの作業フォルダ。
   `input_issue.md` / `input_diff.txt`（入力のコピー）、`translated.md`（全文翻訳）、
@@ -64,7 +66,32 @@ python3 harness.py --backfill-translate  # done 済みの件に翻訳だけ補�
 python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
 python3 harness.py --target spring-projects/spring-batch@6.1.0-RC1 --status  # 対象を選ぶ（省略時は先頭の対象）
 python3 harness.py --target batch-6.0 --fetch-only --check-updates      # name を付けた対象の取得
+python3 harness.py --backend claude --limit 1          # Claude Code で先頭1件（個人環境用。#51）
+python3 harness.py --backend claude --items 5158,5514  # Claude Code で件を指定
+python3 harness.py --backend copilot --status          # サービス別の累計を表示（既定は config の backend）
 ```
+
+### AI サービスの切り替え（`--backend`、#51）
+
+- `--backend copilot|claude` は config の `backend`（既定 `"copilot"`）より優先します。
+  不正値はエラー終了（終了コード 2）。**既定は Copilot**（会社環境は Copilot のみ）。
+- copilot は `copilot_runner.py`（`copilot --agent <役割> ...`）、claude は
+  `claude_runner.py`（`claude -p --output-format json --permission-mode default`、
+  プロンプトは標準入力、役割定義 `.github/agents/<役割>.agent.md` の本文は
+  `--append-system-prompt`。ツール許可は Copilot 用ルールを `--allowedTools`／
+  `--disallowedTools` に変換）。サービス定義と累計の計算は `backends.py`。
+- Claude Code はログイン済み（`claude` → /login）が前提です。子プロセスには
+  `ANTHROPIC_API_KEY`／`ANTHROPIC_AUTH_TOKEN`・`GITHUB_TOKEN`／`GH_TOKEN` を渡しません。
+- 予算ガード・累計の単位はサービスごと：Copilot は credits
+  （`budget_warn_credits`／`budget_stop_credits`）、Claude Code は USD
+  （`budget_warn_usd`／`budget_stop_usd`、既定 15／30。`total_cost_usd` は
+  API 料金換算の概算）。run-log の各行に `backend`・`unit`・`cost` が入り、
+  backend の無い既存行は Copilot として数えます。`--status` は両サービスの
+  累計を単位つきで表示します。
+- state.json には件・役割ごとに `backend`・`model`、Claude Code の消費は
+  `usd`／`usd_total`（Copilot は従来どおり `credits`／`credits_total`）を記録します。
+  AI明示は `GitHub Copilot / <モデル>` または `Claude Code / <モデル>` になります。
+- Claude Code の生ログは `logs/stdout-<役割>.json`（Copilot は `.jsonl`）。
 
 `--target` は通常実行・`--status`・`--fetch-only`・`--check-updates`・
 `--force-items`・`--backfill-translate` 等のすべてに効きます（入力の保存先・
