@@ -1,0 +1,65 @@
+Issue #5518: `FixedLengthTokenizer` in strict mode rejects lines when the open-ended range starts at or before the first range's min
+Reference: PR #5521 (2026-09-03T12:57:38Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5521
+
+--- Diff ---
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/transform/FixedLengthTokenizer.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/transform/FixedLengthTokenizer.java
+index fec7315f3b..f89e173bd7 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/transform/FixedLengthTokenizer.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/transform/FixedLengthTokenizer.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
++ * Copyright 2006-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -85,9 +85,7 @@ private void calculateMaxRange(Range[] ranges) {
+ 			}
+ 			else {
+ 				upperBound = range.getMin();
+-				if (upperBound > maxRange) {
+-					open = true;
+-				}
++				open = true;
+ 			}
+ 
+ 			if (upperBound > maxRange) {
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/transform/FixedLengthTokenizerTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/transform/FixedLengthTokenizerTests.java
+index 609cae752d..000970a2bb 100644
+--- a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/transform/FixedLengthTokenizerTests.java
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/transform/FixedLengthTokenizerTests.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2022 the original author or authors.
++ * Copyright 2006-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -123,6 +123,25 @@ void testLongerLines() {
+ 		assertEquals(line, exception.getInput());
+ 	}
+ 
++	@Test
++	void testLongerLinesSingleOpenRange() {
++		tokenizer.setColumns(new Range(1));
++		line = "H1        12345678       1234567890";
++		FieldSet tokens = tokenizer.tokenize(line);
++		assertEquals(1, tokens.getFieldCount());
++		assertEquals(line.trim(), tokens.readString(0));
++	}
++
++	@Test
++	void testLongerLinesOpenRangeStartingAtFirstColumnMin() {
++		tokenizer.setColumns(new Range(11), new Range(1, 10));
++		line = "H1        12345678       1234567890";
++		FieldSet tokens = tokenizer.tokenize(line);
++		assertEquals(2, tokens.getFieldCount());
++		assertEquals(line.substring(10).trim(), tokens.readString(0));
++		assertEquals(line.substring(0, 10).trim(), tokens.readString(1));
++	}
++
+ 	@Test
+ 	void testLongerLinesOpenRange() {
+ 		tokenizer.setColumns(new Range[] { new Range(1, 10), new Range(11, 25), new Range(26) });
+
