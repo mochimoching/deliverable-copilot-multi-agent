@@ -4,7 +4,7 @@
 
 ## 共通：構成要素・必要なもの・事前確認
 - エージェント定義5ファイル：`.github/agents/` の translator（全文翻訳のみ）／planner（計画のみ、読み取り・検索だけ）／writer（計画に沿った実装・執筆）／reviewer（JSON の修正指示だけ、読み取り・検索だけ）／fixer（レビューJSONの範囲だけ修正）
-- ハーネス一式：`harness/`（harness.py／fetcher.py／github_client.py／copilot_runner.py／validate.py／webui.py／config.json／guidelines/）
+- ハーネス一式：`harness/`（harness.py／fetcher.py／github_client.py／copilot_runner.py／claude_runner.py／backends.py／validate.py／webui.py／config.json／guidelines/）
 - 必要なもの：Copilot シート付き GitHub アカウント、VS Code、Copilot CLI、Python 3、Git（npm 導入時は Node.js も）
 - 事前確認：対象アカウントでログインでき対象リポジトリにアクセスできる／Copilot シートが割り当てられている（VS Code で応答すればよい）／CLI がプラン・組織ポリシーで有効
 - AI Credits の上限と課金方針を確認する。月枠を使い切っても自動で止まらない場合がある。実行中は消費を記録し、減りが速ければ管理者・組織へ相談する
@@ -23,7 +23,8 @@
 ```
 - `fetch`：全対象に共通の取得設定（enabled／max_issues／max_comments／max_diff_size／order／issue_numbers）。`targets` が無い／空の場合だけ、従来どおり `fetch` の owner／repo／milestone／state が唯一の対象になる（後方互換）。トップレベルの `exclude_issues` は実行対象から外す件の共通指定
 - 取得入力の保存先は `harness/inputs/{owner}/{repo}/{milestone}/{state}/current/markdown/`（#49 で owner を追加。同名 repo の別 owner と衝突しないため）。旧レイアウト `inputs/{repo}/...` の取得済み入力は読まれないので**再取得が必要**（inputs/ は git 管理外。次回の通常実行・`--fetch-only`・Web UI の「issue を取得」で取り直される。成果物 outputs/run/ の場所は変わらず、完了済みの件は完了のまま）
-- `budget_warn_credits`／`budget_stop_credits`：目安は月枠の2割で警告、4割で停止（月枠1,500 の例：300／600）
+- `budget_warn_credits`／`budget_stop_credits`：Copilot 用（単位 credits）。目安は月枠の2割で警告、4割で停止（月枠1,500 の例：300／600）
+- `budget_warn_usd`／`budget_stop_usd`：Claude Code 用（単位 USD。既定 15／30）。下記「AI サービスの切り替え」参照
 - `diff_max_chars`／`input_warn_chars`：題材の入力サイズに合わせる
 - `required_sections`／`summary_template_sections`：既定は課題概要／原因／対応方針。題材が変われば差し替える
 - `guidelines_dir`／`guideline_files`：既定は同梱の `guidelines`（相対指定、絶対パスも可）。実行時に全文をプロンプトへ渡す
@@ -32,6 +33,21 @@
 - translator 工程（planner の前段）：全文翻訳。コードブロックの原文一致と見出し構造を機械検証する。翻訳だけ後から足す場合は `--backfill-translate`。翻訳不要な題材では工程と検証下限（`translation_min_ratio`）を調整する
 - AI明示と #参照のリンク化は、モデルに任せずハーネスの後処理で決定的に適用する。要約の構成は課題概要／原因／対応方針で、バグ issue のみ「バグの発生タイミング」が加わる
 - 別の定型作業に使う場合は、入力の組み立て部分だけ差し替える（進行・検証・予算ガードはそのまま）
+
+## 共通：AI サービスの切り替え（GitHub Copilot／Claude Code。#51）
+- **既定は GitHub Copilot**。会社環境では Copilot のみ許可されているため、`backend` は `"copilot"` のまま使う。Claude Code は個人環境用
+- `backend`：`"copilot"`（既定）または `"claude"`。CLI の `--backend copilot|claude` が config より優先、Web UI は画面上部の「AI サービス」リストボックスで選ぶ（実行のたびに `--backend` を明示して起動する）。それ以外の値はエラーで止まる
+- モデル：Copilot は従来どおり `model`、Claude Code は `claude_model`（既定 `"claude-sonnet-5-5"`。Copilot 側と同じ Sonnet 5.5 系にそろえている）。`null` にすると `--model` を付けず CLI 既定に任せ、事前確認の応答から実際のモデル名を取って AI明示・記録に使う
+- `claude_bin`：既定 `claude`。解決方式は `copilot_bin` と同じ（PATH → `~/.local/bin/claude` → 設定値）
+- `agents_dir`：役割定義の置き場所（既定 null＝リポジトリの `.github/agents/`）。Claude Code では各 `.agent.md` の本文をシステムプロンプトに追記して渡す（frontmatter の `tools` は許可の上限としてだけ使う）
+- `claude_role_prompt`：役割定義の渡し方。既定 `"auto"`（`claude_bin` が `.cmd`／`.bat` の npm シム、または本文が長い場合は標準入力の先頭に埋め込み、それ以外は `--append-system-prompt`）。`"arg"`／`"stdin"` で固定もできる
+- `claude_extra_args`：Claude Code に追加で渡す引数（既定 `[]`。例：MCP サーバを読ませない `--strict-mcp-config`。使う版で有効か確認してから足す）
+- Claude Code 利用時の前提：
+  - Claude Code を導入し、**ターミナルで `claude` を起動して /login でログイン済み**であること（サブスクリプション認証）。ハーネスは `ANTHROPIC_API_KEY`／`ANTHROPIC_AUTH_TOKEN` を子プロセスに渡さない（API キー認証＝従量課金に切り替わらないようにするため）。ログインしていないと事前確認で止まり、`/login` するよう案内が出る
+  - 利用上限・レート制限に達した場合も事前確認（または実行中の呼び出し）で止まる。時間をおいて再実行する
+  - ツール権限は役割ごとに最小限：translator は Read と `translated.md` への書き込みだけ、planner／reviewer は Read／Glob／Grep だけ、writer は `draft.md`・fixer は `final.md` への書き込みだけ。Bash・Web 取得・サブエージェントは常に禁止。`--permission-mode default` で、許可リスト外のツールは非対話実行では拒否される（拒否された呼び出しは run-log の `permission_denials` に残る）。ユーザー設定（`~/.claude/settings.json`）で広い許可を入れていると合算されるため、個人環境の設定も確認する
+- 予算ガードの単位の違い：Copilot は **credits**、Claude Code は **USD**（Claude Code が出す `total_cost_usd`。API 料金換算の概算で、サブスクリプションでは実際の請求額ではないが、使用量の目安として予算ガードに使う）。run-log の各行に `backend`・`unit`・`cost` を記録し、累計・warn／stop・概算はサービスごとに別々に数える（合算しない）。#51 より前の run-log の行は Copilot（credits）として数える
+- 成果物の AI明示：Copilot では `生成AI(GitHub Copilot / <モデル>)`、Claude Code では `生成AI(Claude Code / <モデル>)`。state.json の件・役割の記録にも実行したサービスとモデル名が残る
 
 ## Linux 手順
 - **1. エージェント定義の配置**：対象リポジトリに `.github/agents/` を作り、定義5ファイルをコピーする
@@ -96,6 +112,7 @@ python webui.py --port 8780  # ポートを変える場合
 ## 共通：Web UI（要約状況確認・実行指示）
 - 起動は各 OS 手順5。ブラウザで `http://127.0.0.1:8765/` を開く（ポートは `config.json` の `webui_port`、`--port` 指定時はその値。起動時に URL が表示される）。停止は起動したターミナルで Ctrl+C
 - 前提：実行指示から要約を回す場合は、取得用 `GITHUB_TOKEN` を起動するターミナルで設定しておく（Web UI が起動するハーネスに環境変数が引き継がれる）。一覧・成果物参照だけなら不要
+- AI サービスの選択（#51）：画面上部の「AI サービス」リストボックス（GitHub Copilot／Claude Code）で、要約実行に使うサービスを選ぶ。初期値は config の `backend`（既定 Copilot）で、選択はブラウザ（localStorage）に記憶される。累積・予算ガード・概算・一覧の「消費」列は選択中のサービスの値と単位（credits／USD）で表示し、もう一方のサービスの累積は参考として小さく併記する（単位が違うので合算しない）。確認ダイアログと進捗表示にもサービス名と単位が出る。実行中・取得中は切り替えできない。「issue を取得」は AI サービスを使わないので選択の影響を受けない
 - 対象の選択：`targets` が2件以上あると、画面上部に「対象」リストボックスが出る。切り替えると一覧・累積 credits・最終更新チェック日時・取得・要約実行・成果物の別タブがその対象のものになる。選択はブラウザ（localStorage）に記憶され、次に開いたときに復元される（設定から消えた対象を記憶していた場合は先頭の対象に戻る）。実行中・取得中は切り替えできない（進捗表示には対象名が出る。実行中にページを開き直すと実行中の対象に合わせて表示する）。対象が1件だけのときはリストボックスを出さず、「対象:」の行だけを表示する
 - 取得入力の保存先変更（#49）：旧レイアウトの取得済み入力は読まれないため、更新後に一度「issue を取得」（または CLI の `--fetch-only`）で取り直す。完了済みの件は成果物から完了のまま表示される
 - ローカル限定：`127.0.0.1` にのみバインドし、他の PC からは開けない。認証は無いので外部公開しない
@@ -135,6 +152,8 @@ python webui.py --port 8780  # ポートを変える場合
 | 事前確認で「Classic Personal Access Tokens (ghp_) are not supported by Copilot」 | 取得用 GITHUB_TOKEN が CLI に渡り、保存済みログインより優先されたため。修正版では CLI 起動時に自動で除外される。旧版の回避策：`--fetch-only` で取得後に環境変数 GITHUB_TOKEN を外して実行する |
 | UnicodeDecodeError（'cp932' codec can't decode） | 日本語 Windows で CLI 出力を cp932 復号していたため。修正版で UTF-8 指定に解消。旧版の回避策：環境変数 PYTHONUTF8=1 を設定して実行する |
 | Windows で役割がファイルを作成せず短い返答で終わる／ログが JSON でなくプレーンテキスト | 旧版がプロンプトをコマンドライン引数（-p）で渡しており、npm シム（copilot.cmd）経由の cmd.exe 解析で長大な引数が壊れ、後続オプションまで巻き込まれたため。修正版ではプロンプトを標準入力で渡して解消 |
+| Claude Code で事前確認が「認証エラー」「/login」で止まる | ターミナルで `claude` を起動して /login でログインする。ハーネスは ANTHROPIC_API_KEY を渡さないため、API キーだけの環境では動かない（意図どおり） |
+| Claude Code で役割がファイルを作らず終わる | run-log の `permission_denials` を確認する。許可リスト（書き込みは成果物1ファイルだけ）外の操作が拒否されている。Windows の npm シム経由なら `claude_role_prompt` が auto（標準入力に埋め込み）になっているか確認する |
 | Web UI が「ポート <番号> で起動できませんでした」で起動しない | ポートが他のプロセスで使用中。`--port <番号>` で別ポートを指定するか、config.json の `webui_port` を変更する |
 | Web UI で状態が途中段階（例：未要約・レビュー済み）のまま止まって見える | 実行が途中で終わった件。選択して再実行すればその段階から再開して完了できる。済んだ役割は呼び直さないので、残りの役割が無ければ消費は事前確認分のみ（fixer 等が残っていればその分も消費） |
 | Web UI からの実行が失敗した／止まった | 保存先フォルダ（state.json と同じ場所）の `webui-run.log` にハーネスの出力が残るので、まずそこを見る。画面のログ末尾にも表示される。件の成果物や状態を削除する前に必ずログを確認する |

@@ -37,6 +37,13 @@ GET /artifact、POST /api/run、POST /api/fetch で共通）。未指定は先�
 対象（後方互換）、不正（存在しない・空・複数指定）は 400。対象一覧は
 GET /api/targets。子プロセスには --target <name> を渡す。
 
+#51：AI サービス（copilot / claude）。画面上部のリストボックスで選び、
+POST /api/run の本文 backend（省略時は config の backend、不正値は 400）を
+子プロセスに --backend で渡す。GET /api/issues の backend=<名前>（不正は
+400）で、累計・予算・概算・件の消費をそのサービスの単位（credits / USD）で
+返す（totals には両サービスの累計）。取得（POST /api/fetch）は AI サービスに
+依存しないので backend を渡さない。
+
 検証用の差し替え口：環境変数 WEBUI_HARNESS_SCRIPT に Python スクリプトの
 パスを指定して起動すると、harness.py の代わりにそのスクリプトを同じ引数で
 起動する（モック検証用。未設定時は通常どおり harness.py）。取得も同じ
@@ -63,6 +70,7 @@ from urllib.parse import parse_qs, urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import backends as B  # noqa: E402
 import fetcher  # noqa: E402
 import github_client  # noqa: E402
 import harness as H  # noqa: E402
@@ -98,8 +106,15 @@ RUN_LOG_NAME = "webui-run.log"
 RUN_MAX_ITEMS = 50
 RUN_BODY_MAX_BYTES = 64 * 1024
 ISSUE_NUMBER_MAX = 999_999_999
-DEFAULT_ESTIMATE_PER_ITEM = 40.0   # 完了実績が無いときの1件あたり概算
-PREFLIGHT_ESTIMATE = 7.0           # 事前確認（preflight）分の概算
+DEFAULT_ESTIMATE_PER_ITEM = 40.0   # 完了実績が無いときの1件あたり概算（credits）
+PREFLIGHT_ESTIMATE = 7.0           # 事前確認（preflight）分の概算（credits）
+# AI サービスごとの概算の既定値（#51。単位はそのサービスのもの）。
+# claude（USD）は 1件＝5役割×数ターンを Sonnet 料金で見積もった目安
+ESTIMATE_DEFAULTS = {
+    "copilot": {"per_item": DEFAULT_ESTIMATE_PER_ITEM,
+                "preflight": PREFLIGHT_ESTIMATE},
+    "claude": {"per_item": 1.0, "preflight": 0.05},
+}
 LOG_TAIL_LINES = 40
 LOG_TAIL_BYTES = 16 * 1024
 # ハーネスの進捗行「[i/n] issue #番号 (...)」
@@ -414,8 +429,15 @@ def _failure_reason(rec: dict) -> str | None:
     return None
 
 
-def collect_payload(cfg: dict) -> dict:
-    """設計 §4 の判定方法で issue 一覧ペイロードを組み立てる。"""
+def collect_payload(cfg: dict, backend: str | None = None) -> dict:
+    """設計 §4 の判定方法で issue 一覧ペイロードを組み立てる。
+
+    backend は表示中の AI サービス（#51）。累計・予算・概算はそのサービスの
+    単位で返す（totals には両サービスの累計を単位つきで入れる）。None なら
+    config の backend（無ければ copilot）。
+    """
+    if backend is None:
+        backend = B.resolve_backend(cfg)
     warnings: list[str] = []
     runs_dir = H.default_runs_dir(cfg)
     state_path = os.path.join(runs_dir, "state.json")
@@ -457,20 +479,21 @@ def collect_payload(cfg: dict) -> dict:
     state_nums = {int(k) for k in state_items if str(k).isdigit()}
     numbers = sorted(discovered | state_nums | artifact_nums)
 
-    total_credits = 0.0
+    # 累計はサービスごとに分けて数える（#51。backend の無い既存行は copilot）
+    totals_raw = {b: 0.0 for b in B.BACKENDS}
     if os.path.isfile(log_path):
         try:
-            with open(log_path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        total_credits += float(json.loads(line).get("credits", 0.0))
-                    except (json.JSONDecodeError, TypeError, ValueError):
-                        continue
+            with open(log_path, encoding="utf-8", errors="replace"):
+                pass
+            totals_raw = B.sum_log_all(log_path)
         except OSError as e:
             warnings.append(f"run-log.jsonl を読めませんでした: {e}")
+    totals = {}
+    for b in B.BACKENDS:
+        warn, stop = B.budget_for(cfg, b)
+        totals[b] = {"label": B.LABELS[b], "unit": B.unit_of(b),
+                     "unit_label": B.unit_label(b),
+                     "total": round(totals_raw[b], 6), "warn": warn, "stop": stop}
 
     # 更新チェックの結果（#43）。無い・壊れている場合は全件「更新なし」
     stale_data, stale_warning = S.load_stale(runs_dir)
@@ -502,6 +525,12 @@ def collect_payload(cfg: dict) -> dict:
             os.path.join(input_base, "issues", f"issue_{num}.md"),
         ])
         credits = rec.get("credits_total") if isinstance(rec, dict) else None
+        # サービスごとの件の消費（#51）。記録が無い・0 のサービスは None
+        costs = {}
+        for b in B.BACKENDS:
+            v = rec.get(B.total_key(b)) if isinstance(rec, dict) else None
+            costs[b] = v if isinstance(v, (int, float)) and (
+                v or b == "copilot") else None
         is_stale, remote_updated_at = _stale_for(stale_map, num, status, workdir)
         issues.append({
             "number": num,
@@ -517,6 +546,8 @@ def collect_payload(cfg: dict) -> dict:
             "fetched": num in discovered,
             "verdict": rec.get("verdict") if isinstance(rec, dict) else None,
             "credits": credits if isinstance(credits, (int, float)) else None,
+            "costs": costs,
+            "backend": rec.get("backend") if isinstance(rec, dict) else None,
             "failure_reason": _failure_reason(rec) if status == "failed" else None,
             "stale": is_stale,
             "remote_updated_at": remote_updated_at,
@@ -535,10 +566,16 @@ def collect_payload(cfg: dict) -> dict:
             "milestone": fetch.get("milestone"),
             "state": fetch.get("state"),
         },
-        "total_credits": round(total_credits, 4),
+        # 互換用（Copilot の credits）。画面は backend / totals を使う
+        "total_credits": round(totals_raw["copilot"], 4),
         "budget_warn_credits": cfg.get("budget_warn_credits"),
         "budget_stop_credits": cfg.get("budget_stop_credits"),
-        "estimate": estimate_basis(issues),
+        "backend": backend,
+        "default_backend": B.resolve_backend(cfg),
+        "backends": [{"name": b, "label": B.LABELS[b],
+                      "unit_label": B.unit_label(b)} for b in B.BACKENDS],
+        "totals": totals,
+        "estimate": estimate_basis(issues, backend),
         "update_check": ({
             "checked_at": stale_data.get("checked_at"),
             "stale_count": sum(1 for i in issues if i["stale"]),
@@ -594,28 +631,42 @@ def fetch_unavailable_reason(cfg: dict) -> str | None:
     return None
 
 
-def estimate_basis(issues: list[dict]) -> dict:
-    """概算 credits の根拠（設計 §6）。
+def estimate_basis(issues: list[dict], backend: str = "copilot") -> dict:
+    """概算の根拠（設計 §6。#51 で AI サービスごと）。
 
-    完了済み issue の credits_total 平均（実績が無ければ 40）× 件数
-    ＋ 事前確認分 約7。あくまで目安。
+    そのサービスで完了した issue の件の消費の平均（実績が無ければ既定値。
+    copilot 40 credits、claude 1.0 USD）× 件数 ＋ 事前確認分。あくまで目安。
+    単位は backend のもの（unit / unit_label に入れる）。
     """
-    done = [i["credits"] for i in issues
-            if i["status"] == "done" and isinstance(i.get("credits"), (int, float))]
+    done = []
+    for i in issues:
+        if i["status"] != "done":
+            continue
+        v = (i.get("costs") or {}).get(backend)
+        if v is None and backend == "copilot":
+            v = i.get("credits")
+        # 別サービスで完了した件（このサービスの消費が 0）は実績に数えない
+        if isinstance(v, (int, float)) and v > 0:
+            done.append(v)
+    defaults = ESTIMATE_DEFAULTS[backend]
     if done:
         per_item = sum(done) / len(done)
         basis = f"完了 {len(done)} 件の実績平均"
     else:
-        per_item = DEFAULT_ESTIMATE_PER_ITEM
+        per_item = defaults["per_item"]
         basis = "実績なしのため既定値"
-    return {"per_item": round(per_item, 2), "preflight": PREFLIGHT_ESTIMATE,
-            "basis": basis}
+    digits = 4 if B.unit_of(backend) == "usd" else 2
+    return {"per_item": round(per_item, digits), "preflight": defaults["preflight"],
+            "basis": basis, "backend": backend, "unit": B.unit_of(backend),
+            "unit_label": B.unit_label(backend)}
 
 
 def estimate_credits(basis: dict, count: int) -> float:
+    """概算（単位は basis の unit。名前は互換のため credits のまま）。"""
     if count <= 0:
         return 0.0
-    return round(basis["per_item"] * count + basis["preflight"], 1)
+    digits = 2 if basis.get("unit") == "usd" else 1
+    return round(basis["per_item"] * count + basis["preflight"], digits)
 
 
 class RunError(Exception):
@@ -659,6 +710,22 @@ def parse_run_request(body: bytes) -> tuple[list[int], bool | None, bool]:
     return numbers, reset_failed, rerun_stale
 
 
+def parse_run_backend(body: bytes, cfg: dict) -> str:
+    """POST /api/run の本文の backend（#51）。省略時は config の backend。
+
+    不正値（copilot / claude 以外・文字列以外）は 400。本文の形式自体は
+    parse_run_request で検証済みであること。
+    """
+    data = json.loads(body.decode("utf-8"))
+    value = data.get("backend")
+    try:
+        if value is None:
+            return B.resolve_backend(cfg)
+        return B.validate_backend(value)
+    except B.BackendError as e:
+        raise RunError(400, str(e))
+
+
 def _redact(text: str) -> str:
     for name in SECRET_ENV_NAMES:
         value = os.environ.get(name)
@@ -685,20 +752,9 @@ def _read_from(path: str, offset: int, max_bytes: int) -> str:
     return text
 
 
-def _sum_credits_from(path: str, offset: int) -> float:
-    total = 0.0
-    try:
-        with open(path, "rb") as f:
-            f.seek(offset)
-            for line in f:
-                try:
-                    total += float(json.loads(line.decode("utf-8", errors="replace"))
-                                   .get("credits", 0.0))
-                except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
-                    continue
-    except OSError:
-        pass
-    return round(total, 4)
+def _sum_credits_from(path: str, offset: int, backend: str = "copilot") -> float:
+    """run-log の offset 以降の、backend の行の合計（単位は backend のもの）。"""
+    return B.sum_log(path, backend, offset=offset)
 
 
 def _file_size(path: str) -> int:
@@ -729,7 +785,8 @@ class RunManager:
             if self._active():
                 raise RunError(409, self._busy_message())
             numbers, _requested_reset, rerun_stale = parse_run_request(body)
-            payload = collect_payload(cfg)
+            backend = parse_run_backend(body, cfg)
+            payload = collect_payload(cfg, backend)
             by_num = {i["number"]: i for i in payload["issues"]}
             unknown = [n for n in numbers if n not in by_num]
             if unknown:
@@ -772,11 +829,18 @@ class RunManager:
                 cmd += ["--force-items", ",".join(str(n) for n in force)]
             if target_name:
                 cmd += ["--target", target_name]
+            # AI サービスは常に明示して渡す（config の既定と食い違わないように）
+            cmd += ["--backend", backend]
             header = (f"webui run start {{started_at}} target={_fmt_braces(target_name)} items="
                       f"{','.join(str(n) for n in numbers)}"
                       f"{' --reset-failed' if reset_failed else ''}"
                       + (f" --force-items {','.join(str(n) for n in force)}"
-                         if force else ""))
+                         if force else "")
+                      + f" --backend {backend}")
+            backend_info = {"backend": backend,
+                            "backend_label": B.LABELS[backend],
+                            "unit": B.unit_of(backend),
+                            "unit_label": B.unit_label(backend)}
             info = self._launch(cfg, cmd, header, {
                 "kind": "run",
                 "target": target_name,
@@ -784,12 +848,14 @@ class RunManager:
                 "reset_failed": reset_failed,
                 "force_items": force,
                 "estimate_credits": estimate,
+                **backend_info,
             })
             return {"started": True, "kind": "run", "target": target_name,
                     "items": numbers,
                     "reset_failed": reset_failed,
                     "force_items": force,
                     "estimate_credits": estimate,
+                    **backend_info,
                     "started_at": info["started_at"]}
 
     def start_fetch(self, cfg: dict) -> dict:
@@ -973,6 +1039,14 @@ class RunManager:
             "current_stage": current_stage,
             "roles_done": roles_done,
             "roles_done_labels": [ROLE_LABELS[r] for r in roles_done],
+            # 今回の消費は実行した AI サービスの行だけ・その単位で数える（#51）
+            "backend": info.get("backend", "copilot"),
+            "backend_label": info.get("backend_label", B.LABELS["copilot"]),
+            "unit": info.get("unit", "credits"),
+            "unit_label": info.get("unit_label", "credits"),
+            "session_cost": _sum_credits_from(info["runlog_path"],
+                                              info["runlog_offset"],
+                                              info.get("backend", "copilot")),
             "session_credits": _sum_credits_from(info["runlog_path"],
                                                  info["runlog_offset"]),
             "log_file": RUN_LOG_NAME,
@@ -1110,13 +1184,22 @@ a.issue-link { color: #0b57d0; }
 <select id="target-select"></select>
 <span class="sub" id="target-lock-note"></span>
 </div>
+<div class="target-bar" id="backend-bar">
+<label for="backend-select">AI サービス：</label>
+<select id="backend-select">
+<option value="copilot">GitHub Copilot</option>
+<option value="claude">Claude Code</option>
+</select>
+<span class="sub" id="backend-lock-note"></span>
+</div>
 <p id="target"></p>
 <p id="credits"></p>
+<p id="credits-other" class="sub"></p>
 <p id="update-check"></p>
 </header>
 <div class="fetch-bar">
 <button id="fetch-btn" type="button">issue を取得…</button>
-<span class="sub">GitHub から未取得の issue を取得し、完了済み件の更新をチェックします（credits は消費しません）</span>
+<span class="sub">GitHub から未取得の issue を取得し、完了済み件の更新をチェックします（AI サービスは使わず、credits・USD とも消費しません）</span>
 </div>
 <div id="mock-banner" class="mock" hidden>検証モード：環境変数
 WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わりに起動されます。</div>
@@ -1144,7 +1227,7 @@ WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わり�
 <div id="warnings"></div>
 <table>
 <thead><tr><th></th><th>番号</th><th>タイトル</th><th>状態</th><th>verdict</th>
-<th>消費 credits</th><th>成果物</th></tr></thead>
+<th id="cost-head">消費 credits</th><th>成果物</th></tr></thead>
 <tbody id="rows"></tbody>
 </table>
 <p class="note">成果物名を押すと、別タブで本文を表示します（.md はテキスト／プレビュー切替あり）。
@@ -1185,6 +1268,46 @@ const TARGET_KEY = "webui.target";
 let currentTarget = null;
 let targetList = [];
 let followedRun = false;
+// AI サービス（#51）。選択は localStorage に記憶する。未記憶なら config の既定
+const BACKEND_KEY = "webui.backend";
+const BACKEND_LABELS = {copilot: "GitHub Copilot", claude: "Claude Code"};
+const BACKEND_UNITS = {copilot: "credits", claude: "USD"};
+let currentBackend = null;
+let defaultBackend = "copilot";
+let totals = {};
+(function () {
+  let saved = null;
+  try { saved = localStorage.getItem(BACKEND_KEY); } catch (e) {}
+  if (saved && BACKEND_LABELS[saved]) currentBackend = saved;
+})();
+function backendOrDefault() { return currentBackend || defaultBackend; }
+function rememberBackend() {
+  try { localStorage.setItem(BACKEND_KEY, currentBackend); } catch (e) {}
+}
+// 単位つきの金額表示。USD は $ 付き（累計・今回の消費は4桁、概算は2桁）
+function fmtCost(v, backend, digits) {
+  const n = Number(v || 0);
+  if (backend === "claude") return "$" + n.toFixed(digits == null ? 4 : digits);
+  return n.toFixed(digits == null ? 2 : digits) + " credits";
+}
+function renderBackendSelect() {
+  const sel = document.getElementById("backend-select");
+  sel.value = backendOrDefault();
+  sel.disabled = runActive;
+  document.getElementById("backend-lock-note").textContent =
+    runActive ? "（実行中・取得中は切り替えできません）" : "";
+  document.getElementById("cost-head").textContent =
+    "消費 " + BACKEND_UNITS[backendOrDefault()];
+}
+function switchBackend(name) {
+  if (runActive || !BACKEND_LABELS[name] || name === backendOrDefault()) {
+    renderBackendSelect(); return;
+  }
+  currentBackend = name;
+  rememberBackend();
+  render();
+  tick();
+}
 // API の URL に対象指定を付ける（未確定のときは付けない＝サーバ側で先頭の対象）
 function withTarget(url) {
   if (currentTarget == null) return url;
@@ -1212,6 +1335,7 @@ function renderTargetSelect() {
   sel.disabled = runActive;
   document.getElementById("target-lock-note").textContent =
     runActive ? "（実行中・取得中は切り替えできません）" : "";
+  renderBackendSelect();
 }
 function rememberTarget() {
   try { localStorage.setItem(TARGET_KEY, currentTarget); } catch (e) {}
@@ -1257,14 +1381,20 @@ function selectable(issue) {
 }
 function estimateFor(n) {
   if (n <= 0) return 0;
-  return Math.round((estimate.per_item * n + estimate.preflight) * 10) / 10;
+  return Math.round((estimate.per_item * n + estimate.preflight) * 100) / 100;
+}
+// 概算の表示（単位は概算を計算した AI サービスのもの）
+function fmtEstimate(v) {
+  const b = estimate.backend || backendOrDefault();
+  return b === "claude" ? fmtCost(v, b, 2) : fmtCost(v, b, 1);
 }
 function updateSelectionInfo() {
   const n = selected.size;
   document.getElementById("selection-info").textContent =
-    "選択 " + n + " 件 / 概算 約 " + estimateFor(n).toFixed(1) + " credits" +
-    "（1件あたり " + estimate.per_item.toFixed(1) + "：" + estimate.basis +
-    "、事前確認分 " + estimate.preflight + "）";
+    "選択 " + n + " 件 / 概算 約 " + fmtEstimate(estimateFor(n)) +
+    "（" + (BACKEND_LABELS[estimate.backend] || "") + "。1件あたり " +
+    fmtEstimate(estimate.per_item) + "：" + estimate.basis +
+    "、事前確認分 " + fmtEstimate(estimate.preflight) + "）";
   const btn = document.getElementById("run-btn");
   btn.disabled = runActive || n === 0;
   document.getElementById("select-all").disabled = runActive;
@@ -1324,7 +1454,7 @@ function render() {
       '<td><span class="badge ' + issue.status + '"' + badgeTitle + ">" +
         esc(issue.status_label) + "</span>" + staleBadge(issue) + sub + "</td>" +
       "<td>" + esc(issue.verdict || "") + "</td>" +
-      "<td>" + (issue.credits == null ? "" : issue.credits.toFixed(2)) + "</td>";
+      "<td>" + costCell(issue) + "</td>";
     const td = document.createElement("td");
     td.className = "artifacts";
     const arts = issue.artifacts || {};
@@ -1346,6 +1476,14 @@ function render() {
 }
 const ARTIFACT_ORDER = ["final.md", "translated.md", "review.json",
                         "plan.md", "draft.md"];
+// 件の消費は選択中の AI サービスの値・単位で出す（#51）
+function costCell(issue) {
+  const b = backendOrDefault();
+  let v = (issue.costs || {})[b];
+  if (v === undefined && b === "copilot") v = issue.credits;
+  if (v == null) return "";
+  return b === "claude" ? "$" + Number(v).toFixed(4) : Number(v).toFixed(2);
+}
 function fmtTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -1370,9 +1508,19 @@ function linkTo(url, innerHtml) {
 async function load() {
   const seq = ++loadSeq;
   const requested = currentTarget;
-  const res = await fetch(withTarget("/api/issues"));
+  const requestedBackend = currentBackend;
+  let url = withTarget("/api/issues");
+  if (currentBackend)
+    url += (url.indexOf("?") < 0 ? "?" : "&") + "backend=" + encodeURIComponent(currentBackend);
+  const res = await fetch(url);
   const data = await res.json();
   if (seq !== loadSeq) return;  // 後から始まった読み込みを優先する
+  if (!res.ok && res.status === 400 && data.code === "backend" && currentBackend) {
+    // 記憶していたサービス名が不正：記憶を消して既定で読み直す
+    currentBackend = null;
+    try { localStorage.removeItem(BACKEND_KEY); } catch (e) {}
+    return load();
+  }
   if (!res.ok) {
     if (res.status === 400 && data.code === "target") {
       // 選択中の対象が設定から消えた：対象一覧を読み直して先頭に戻す
@@ -1391,13 +1539,35 @@ async function load() {
     "対象: " + (t.name ? t.name + "（" : "") +
     [t.owner, t.repo, t.milestone, t.state].filter(Boolean).join(" / ") +
     (t.name ? "）" : "");
-  document.getElementById("credits").textContent =
-    "累積 credits: " + data.total_credits.toFixed(2) +
-    "（warn " + data.budget_warn_credits +
-    " / stop " + data.budget_stop_credits + "）";
-  budget = {total: data.total_credits, warn: data.budget_warn_credits,
-            stop: data.budget_stop_credits};
+  if (currentBackend !== requestedBackend) return load();  // 読み込み中に切り替えた
+  if (data.default_backend) defaultBackend = data.default_backend;
+  // 累計は選択中の AI サービスの値・単位で出し、もう一方は参考として小さく出す
+  // （単位が違うので合計しない。#51）
+  const shown = data.backend || backendOrDefault();
+  totals = data.totals || {};
+  const t0 = totals[shown];
+  if (t0) {
+    document.getElementById("credits").textContent =
+      "累積（" + t0.label + "）: " + fmtCost(t0.total, shown) +
+      "（warn " + fmtCost(t0.warn, shown, shown === "claude" ? 2 : 0) +
+      " / stop " + fmtCost(t0.stop, shown, shown === "claude" ? 2 : 0) + "）";
+    budget = {total: t0.total, warn: t0.warn, stop: t0.stop};
+  } else {
+    document.getElementById("credits").textContent =
+      "累積 credits: " + data.total_credits.toFixed(2) +
+      "（warn " + data.budget_warn_credits +
+      " / stop " + data.budget_stop_credits + "）";
+    budget = {total: data.total_credits, warn: data.budget_warn_credits,
+              stop: data.budget_stop_credits};
+  }
+  const others = Object.keys(totals).filter(function (b) { return b !== shown; });
+  document.getElementById("credits-other").textContent = others.length
+    ? "参考: " + others.map(function (b) {
+        return totals[b].label + " の累積 " + fmtCost(totals[b].total, b);
+      }).join(" / ") + "（単位が違うため合算しません）"
+    : "";
   if (data.estimate) estimate = data.estimate;
+  renderBackendSelect();
   fetchAvailable = data.fetch_available !== false;
   const uc = data.update_check;
   document.getElementById("update-check").textContent = uc
@@ -1455,13 +1625,20 @@ document.getElementById("run-btn").addEventListener("click", function () {
   });
   const body = document.getElementById("confirm-body");
   body.innerHTML = "";
+  const be = backendOrDefault();
   addLine(body, "対象: " + currentTarget);
+  addLine(body, "AI サービス: " + BACKEND_LABELS[be] + "（単位 " + BACKEND_UNITS[be] + "）");
   addLine(body, "選択 " + picks.length + " 件: " +
           picks.map(function (i) { return "#" + i.number; }).join(", "));
-  addLine(body, "概算 約 " + est.toFixed(1) + " credits（目安。1件あたり " +
-          estimate.per_item.toFixed(1) + "：" + estimate.basis +
-          " × " + picks.length + " 件 ＋ 事前確認分 " + estimate.preflight + "）");
-  addLine(body, "この操作は Copilot の credits を消費します。「実行する」を押すまで何も起動しません。");
+  addLine(body, "概算 約 " + fmtEstimate(est) + "（目安。1件あたり " +
+          fmtEstimate(estimate.per_item) + "：" + estimate.basis +
+          " × " + picks.length + " 件 ＋ 事前確認分 " + fmtEstimate(estimate.preflight) + "）");
+  if (be === "claude")
+    addLine(body, "この操作は Claude Code を使います（ログイン済みのサブスクリプション。" +
+            "消費は API 料金換算の USD 概算で表示します。実際の請求額ではありませんが、" +
+            "利用上限に数えられます）。「実行する」を押すまで何も起動しません。");
+  else
+    addLine(body, "この操作は GitHub Copilot の credits を消費します。「実行する」を押すまで何も起動しません。");
   if (reruns.length) {
     addLine(body, "更新ありの完了済み件 " +
             reruns.map(function (i) { return "#" + i.number; }).join(", ") +
@@ -1478,12 +1655,12 @@ document.getElementById("run-btn").addEventListener("click", function () {
               " の状態も途中段階（未要約）に戻します（実行はされません）。", "warn");
   }
   if (budget.stop != null && budget.total + est > budget.stop)
-    addLine(body, "警告：累積 " + budget.total.toFixed(2) + " ＋ 概算 " + est.toFixed(1) +
-            " が予算ガードの stop " + budget.stop +
+    addLine(body, "警告：累積 " + fmtCost(budget.total, be) + " ＋ 概算 " + fmtEstimate(est) +
+            " が予算ガード（" + BACKEND_LABELS[be] + "）の stop " + fmtCost(budget.stop, be, 2) +
             " を超えます。途中で停止し、残りは未要約のまま残る可能性があります。", "warn");
   else if (budget.warn != null && budget.total + est > budget.warn)
-    addLine(body, "注意：累積と概算の合計が予算ガードの warn " + budget.warn +
-            " を超えます。", "warn");
+    addLine(body, "注意：累積と概算の合計が予算ガード（" + BACKEND_LABELS[be] + "）の warn " +
+            fmtCost(budget.warn, be, 2) + " を超えます。", "warn");
   openConfirm("要約の実行確認", "実行する", startRun);
 });
 document.getElementById("fetch-btn").addEventListener("click", function () {
@@ -1495,7 +1672,8 @@ document.getElementById("fetch-btn").addEventListener("click", function () {
           "（取得済みの issue は取り直しません）。");
   addLine(body, "あわせて、完了済みの件について GitHub 側の更新をチェックし、" +
           "手元の取得時点より後に更新された件に「更新あり」を付けます。");
-  addLine(body, "Copilot の credits は消費しません（GitHub API のみ使います）。");
+  addLine(body, "AI サービス（GitHub Copilot / Claude Code）は使いません（GitHub API のみ使います。" +
+          "credits・USD とも消費しません）。");
   addLine(body, "GitHub トークン（環境変数 GITHUB_TOKEN。Web UI を起動したターミナルで設定）が必要です。",
           "warn");
   openConfirm("issue の取得確認", "取得する", startFetch);
@@ -1554,7 +1732,7 @@ async function startRun() {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-WebUI-Token": RUN_TOKEN},
       body: JSON.stringify({items: items, reset_failed: resetFailed,
-                            rerun_stale: rerunStale})
+                            rerun_stale: rerunStale, backend: backendOrDefault()})
     });
     let data = {};
     try { data = await res.json(); } catch (e) {}
@@ -1604,7 +1782,11 @@ function renderFetch(st) {
 }
 // 進捗表示の先頭に対象名を出す（#49）
 function targetPrefix(st) {
-  return st.target ? "［対象 " + st.target + "］" : "";
+  const parts = [];
+  if (st.target) parts.push("対象 " + st.target);
+  // 要約実行のときは AI サービスも出す（取得はサービスに依存しない）
+  if (st.kind === "run" && st.backend_label) parts.push(st.backend_label);
+  return parts.length ? "［" + parts.join(" / ") + "］" : "";
 }
 function renderRun(st) {
   const panel = document.getElementById("run-panel");
@@ -1617,6 +1799,12 @@ function renderRun(st) {
       currentTarget = st.target;
       rememberTarget();
       selected.clear();
+    }
+    // 実行中の AI サービスにも合わせる（実行中は切り替え不可）
+    if (st.running && st.kind === "run" && BACKEND_LABELS[st.backend] &&
+        st.backend !== backendOrDefault()) {
+      currentBackend = st.backend;
+      rememberBackend();
     }
   }
   runActive = !!st.running;
@@ -1644,7 +1832,14 @@ function renderRun(st) {
   } else if (st.running) {
     parts.push("準備中（取得・事前確認）");
   }
-  parts.push("今回の消費 " + Number(st.session_credits || 0).toFixed(2) + " credits");
+  if (st.session_cost != null)
+    parts.push("今回の消費 " + fmtCost(st.session_cost, st.backend) +
+               "（" + (st.backend_label || "") + "）");
+  else
+    parts.push("今回の消費 " + Number(st.session_credits || 0).toFixed(2) + " credits");
+  if (st.estimate_credits != null)
+    parts.push("概算 約 " + (st.backend === "claude"
+      ? fmtCost(st.estimate_credits, "claude", 2) : fmtCost(st.estimate_credits, "copilot", 1)));
   parts.push("経過 " + fmtElapsed(st.elapsed_sec));
   parts.push("開始 " + new Date(st.started_at).toLocaleString());
   if (st.finished_at) parts.push("終了 " + new Date(st.finished_at).toLocaleString());
@@ -1684,6 +1879,9 @@ document.getElementById("filters").addEventListener("click", function (e) {
 document.getElementById("reload").addEventListener("click", tick);
 document.getElementById("target-select").addEventListener("change", function (e) {
   switchTarget(e.target.value);
+});
+document.getElementById("backend-select").addEventListener("change", function (e) {
+  switchBackend(e.target.value);
 });
 (async function init() {
   try {
@@ -2079,8 +2277,20 @@ class Handler(BaseHTTPRequestHandler):
             except TargetRequestError as e:
                 self._send_target_error(e)
                 return
+            # 表示する AI サービス（#51）。未指定は config の backend、不正は 400
+            backends = params.get("backend")
             try:
-                payload = collect_payload(cfg)
+                if backends is None:
+                    backend = B.resolve_backend(cfg)
+                elif len(backends) != 1:
+                    raise B.BackendError("backend は1つだけ指定してください")
+                else:
+                    backend = B.validate_backend(backends[0])
+            except B.BackendError as e:
+                self._send_json(400, {"error": str(e), "code": "backend"})
+                return
+            try:
+                payload = collect_payload(cfg, backend)
                 payload["targets"] = [T.public_info(t) for t in all_targets]
                 RUNS.overlay(payload)
             except Exception as e:

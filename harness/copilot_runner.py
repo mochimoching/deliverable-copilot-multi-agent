@@ -28,6 +28,14 @@ class CallResult:
     error: str = ""
     fatal: bool = False  # 認証エラー・レート制限など、全体を止めるべき失敗
     raw_events: int = 0
+    # #51：サービス共通のコスト。単位は unit（"credits" または "usd"）。
+    # credits は Copilot の credits だけを入れる（Claude Code では 0 のまま）。
+    # 集計・表示は cost と unit を使い、単位の違う値を混ぜない。
+    cost: float = 0.0
+    unit: str = "credits"
+    model: str = ""            # 応答から分かった実際のモデル名（分かる場合）
+    fatal_kind: str = ""       # "auth" / "rate_limit" / "not_found"（fatal の分類）
+    permission_denials: list = field(default_factory=list)
 
 
 FATAL_KEYWORDS = (
@@ -35,6 +43,18 @@ FATAL_KEYWORDS = (
     "unauthorized", "401", "not logged in", "login required",
     "authentication", "session expired", "quota exceeded",
 )
+
+
+RATE_LIMIT_KEYWORDS = ("rate limit", "rate_limit", "too many requests", "429",
+                       "quota exceeded", "usage limit", "limit reached")
+
+
+def classify_fatal(blob: str) -> str:
+    """fatal の分類（事前確認の案内文を出し分けるため）。"""
+    low = (blob or "").lower()
+    if any(k in low for k in RATE_LIMIT_KEYWORDS):
+        return "rate_limit"
+    return "auth"
 
 
 def _find_tokens(node, acc):
@@ -152,6 +172,10 @@ def run_copilot(
     except subprocess.TimeoutExpired:
         return CallResult(ok=False, seconds=time.time() - started,
                           error=f"timeout after {timeout}s")
+    except OSError as e:  # 実行ファイルが見つからない等
+        return CallResult(ok=False, seconds=time.time() - started,
+                          error=f"copilot を起動できません（{copilot_bin}）: {e}",
+                          fatal=True, fatal_kind="not_found")
     seconds = time.time() - started
 
     if raw_log_path:
@@ -173,6 +197,7 @@ def run_copilot(
         error = (proc.stderr or "").strip()[-500:] or f"exit code {exit_code}"
         low = blob.lower()
         fatal = any(k in low for k in FATAL_KEYWORDS)
+    fatal_kind = classify_fatal(blob) if fatal else ""
     return CallResult(
         ok=ok,
         text=parsed["text"],
@@ -184,4 +209,8 @@ def run_copilot(
         error=error,
         fatal=fatal,
         raw_events=parsed["n_events"],
+        cost=parsed["credits"],
+        unit="credits",
+        model=model,
+        fatal_kind=fatal_kind,
     )

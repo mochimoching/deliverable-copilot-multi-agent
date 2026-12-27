@@ -31,6 +31,13 @@ harness/runs/ にフォールバックする。--runs-dir の明示指定は上�
     python3 harness.py --fetch-only --check-updates  # 取得＋完了済み件の更新チェック
     python3 harness.py --force-items 5158  # 完了済みの件を再取得して最初から再実行
     python3 harness.py --target spring-batch --status  # 対象を選んで実行（#49）
+    python3 harness.py --backend claude --limit 1  # AI サービスを選んで実行（#51）
+
+AI サービス（#51）：config の backend（"copilot" 既定／"claude"）または
+--backend（config より優先）で、役割の呼び出し先を GitHub Copilot CLI
+（copilot_runner）と Claude Code（claude_runner）で切り替える。予算ガード・
+run-log の累計・概算の単位はサービスごとに分ける（copilot: credits、
+claude: USD）。定義と累計の計算は backends.py に一本化している。
 
 対象（#49）：config の targets に複数の対象（owner/repo/milestone/state）を
 設定でき、--target <name> で選ぶ（省略時は先頭）。targets が無い／空なら
@@ -52,11 +59,13 @@ from datetime import datetime, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import backends as B  # noqa: E402
 import validate as V  # noqa: E402
 import fetcher  # noqa: E402
 import stale as S  # noqa: E402
 import targets as T  # noqa: E402
 from copilot_runner import run_copilot  # noqa: E402
+from claude_runner import run_claude  # noqa: E402
 
 REPO_ROOT = os.path.dirname(HERE)
 RUNS_DIR = os.path.join(HERE, "runs")
@@ -107,24 +116,61 @@ def default_runs_dir(cfg: dict) -> str:
     return os.path.join(HERE, "runs")
 
 
-def resolve_copilot_bin(cfg: dict) -> str:
-    """config の copilot_bin を実行可能なパスに解決する。
+def _resolve_bin(configured: str, default_name: str) -> str:
+    """実行ファイル名を実行可能なパスに解決する（copilot_bin / claude_bin 共通）。
 
-    既定値は "copilot"（PATH 経由）。PATH にない環境では、よくある導入先
-    ~/.local/bin/copilot を探し、見つかればそれを使う。絶対パス指定の
+    既定値は default_name（PATH 経由）。PATH にない環境では、よくある導入先
+    ~/.local/bin/<default_name> を探し、見つかればそれを使う。絶対パス指定の
     場合はそのまま使う。どれにも当てはまらなければ設定値を返し、呼び出し
     時のエラーに任せる。
     """
-    configured = cfg.get("copilot_bin") or "copilot"
+    configured = configured or default_name
     if os.sep in configured and os.path.isfile(configured):
         return configured
     found = shutil.which(configured)
     if found:
         return found
-    fallback = os.path.expanduser("~/.local/bin/copilot")
+    fallback = os.path.expanduser(f"~/.local/bin/{default_name}")
     if os.path.isfile(fallback):
         return fallback
     return configured
+
+
+def resolve_copilot_bin(cfg: dict) -> str:
+    """config の copilot_bin（既定 "copilot"）を解決する。"""
+    return _resolve_bin(cfg.get("copilot_bin") or "copilot", "copilot")
+
+
+def resolve_claude_bin(cfg: dict) -> str:
+    """config の claude_bin（既定 "claude"）を copilot_bin と同じ方式で解決する。"""
+    return _resolve_bin(cfg.get("claude_bin") or "claude", "claude")
+
+
+def run_backend(cfg: dict) -> str:
+    """この実行の AI サービス（main で解決済みの値。未設定なら copilot）。"""
+    b = cfg.get("backend")
+    return b if b in B.BACKENDS else B.DEFAULT_BACKEND
+
+
+def run_model(cfg: dict) -> str | None:
+    """この実行のモデル名（main で解決済みの値。無ければ config から）。"""
+    if "run_model" in cfg:
+        return cfg["run_model"]
+    return B.model_for(cfg, run_backend(cfg))
+
+
+def display_model(cfg: dict) -> str | None:
+    """AI明示・記録に書くモデル名。
+
+    指定モデル（run_model）が無い（claude_model が null で CLI 既定に任せる）
+    場合は、事前確認の応答から分かった実際のモデル名（detected_model）。
+    呼び出しには --model を付けないまま（CLI 既定に任せる）にする。
+    """
+    return run_model(cfg) or cfg.get("detected_model")
+
+
+def cost_label(cfg: dict, value: float) -> str:
+    return B.fmt_cost(value, run_backend(cfg))
 
 
 def load_state(cfg: dict) -> dict:
@@ -156,29 +202,25 @@ def append_log(entry: dict) -> None:
         os.fsync(f.fileno())
 
 
+def log_total(backend: str) -> float:
+    """run-log のうち backend の行の累計（単位は backend のもの）。
+
+    backend の記録が無い既存行は copilot（credits）として数える。
+    """
+    return B.sum_log(LOG_PATH, backend)
+
+
+def log_item_total(item: str, backend: str) -> float:
+    return B.sum_log(LOG_PATH, backend, item=item)
+
+
 def log_total_credits() -> float:
-    total = 0.0
-    if os.path.exists(LOG_PATH):
-        with open(LOG_PATH, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    total += float(json.loads(line).get("credits", 0.0))
-    return total
+    """Copilot の累計 credits（#51 以前からの互換用）。"""
+    return log_total("copilot")
 
 
 def log_item_credits(item: str) -> float:
-    total = 0.0
-    if os.path.exists(LOG_PATH):
-        with open(LOG_PATH, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                e = json.loads(line)
-                if e.get("item") == item:
-                    total += float(e.get("credits", 0.0))
-    return total
+    return log_item_total(item, "copilot")
 
 
 def discover_items(cfg: dict) -> list[int]:
@@ -467,40 +509,86 @@ def call_role(cfg, state, item_key, role, prompt, workdir,
     # 書き込みを役割の変更と誤検出しない）
     logs_dir = os.path.join(workdir, "logs")
     os.makedirs(logs_dir, exist_ok=True)
-    raw_log = os.path.join(logs_dir, f"stdout-{role}.jsonl")
+    backend = run_backend(cfg)
+    # Claude Code の出力は JSON 1つなので拡張子を分ける
+    ext = "json" if backend == "claude" else "jsonl"
+    raw_log = os.path.join(logs_dir, f"stdout-{role}.{ext}")
     if attempt > 1:
-        raw_log = os.path.join(logs_dir, f"stdout-{role}-try{attempt}.jsonl")
-    result = run_copilot(
-        cfg["copilot_bin"], prompt, workdir,
-        agent=role, model=cfg["model"],
-        allow_tools=allow, deny_tools=deny,
-        timeout=cfg["call_timeout_sec"], raw_log_path=raw_log,
-    )
-    append_log({
-        "ts": now_iso(), "item": item_key, "role": role, "attempt": attempt,
-        "model": cfg["model"], "credits": round(result.credits, 4),
-        "tokens": result.tokens, "seconds": result.seconds,
-        "ok": result.ok, "exit_code": result.exit_code,
-        "error": result.error or None,
-    })
+        raw_log = os.path.join(logs_dir, f"stdout-{role}-try{attempt}.{ext}")
+    result = invoke_ai(cfg, prompt, workdir, agent=role,
+                       allow=allow, deny=deny, raw_log=raw_log)
+    model = result.model or display_model(cfg) or ""
+    append_log(log_entry(item_key, role, attempt, backend, model, result))
     rec = state["items"][item_key]
     prev = rec["roles"].get(role, {})
-    rec["roles"][role] = {
+    role_rec = {
         "ok": result.ok,
         # リトライ分も含めて累積する（run-log の合計と一致させるため）
-        "credits": round(prev.get("credits", 0.0) + result.credits, 4),
+        "credits": round(prev.get("credits", 0.0) +
+                         (result.cost if backend == "copilot" else 0.0), 4),
         "seconds": round(prev.get("seconds", 0.0) + result.seconds, 1),
         "attempts": attempt,
         "error": result.error or None,
+        "backend": backend,
+        "model": model,
     }
-    rec["credits_total"] = round(
-        sum(r.get("credits", 0.0) for r in rec["roles"].values()), 4)
+    # Claude Code の USD は別キーに累積する（credits と単位を混ぜない）
+    if backend == "claude" or "usd" in prev:
+        role_rec["usd"] = round(prev.get("usd", 0.0) +
+                                (result.cost if backend == "claude" else 0.0), 6)
+    rec["roles"][role] = role_rec
+    update_item_totals(rec)
+    rec["backend"] = backend
+    rec["model"] = model
     save_state(state)
-    print(f"    [{role}] ok={result.ok} credits={result.credits:.2f} "
+    print(f"    [{role}] ok={result.ok} {B.fmt_cost(result.cost, backend)} "
           f"{result.seconds:.0f}s" + (f" error={result.error[:120]}" if result.error else ""))
     if not result.ok and result.fatal:
         raise FatalRun(f"{role}: {result.error}")
     return result
+
+
+def update_item_totals(rec: dict) -> None:
+    """件の合計（credits_total、Claude Code を使った件は usd_total も）を更新する。"""
+    roles = [r for r in rec["roles"].values() if isinstance(r, dict)]
+    rec["credits_total"] = round(sum(r.get("credits", 0.0) for r in roles), 4)
+    if "usd_total" in rec or any("usd" in r for r in roles):
+        rec["usd_total"] = round(sum(r.get("usd", 0.0) for r in roles), 6)
+
+
+def invoke_ai(cfg, prompt, workdir, *, agent=None, allow=(), deny=(),
+              raw_log=None):
+    """この実行の AI サービスで1回呼び出す（runner の切り替え点）。"""
+    if run_backend(cfg) == "claude":
+        return run_claude(
+            cfg["claude_bin"], prompt, workdir,
+            agent=agent, agents_dir=B.agents_dir(REPO_ROOT, cfg),
+            model=run_model(cfg), allow_tools=allow, deny_tools=deny,
+            timeout=cfg["call_timeout_sec"], raw_log_path=raw_log,
+            role_prompt_setting=cfg.get("claude_role_prompt") or "auto",
+            extra_args=tuple(cfg.get("claude_extra_args") or ()))
+    return run_copilot(
+        cfg["copilot_bin"], prompt, workdir,
+        agent=agent, model=run_model(cfg),
+        allow_tools=allow, deny_tools=deny,
+        timeout=cfg["call_timeout_sec"], raw_log_path=raw_log)
+
+
+def log_entry(item, role, attempt, backend, model, result) -> dict:
+    """run-log の1行。backend・unit・cost を必ず含める（#51）。"""
+    entry = {
+        "ts": now_iso(), "item": item, "role": role, "attempt": attempt,
+        "model": model, **B.log_entry_cost_fields(backend, result.cost),
+        "tokens": result.tokens, "seconds": result.seconds,
+        "ok": result.ok, "exit_code": result.exit_code,
+        "error": result.error or None,
+    }
+    if result.permission_denials:
+        # Claude Code が拒否したツール呼び出し（許可リスト外）。種類だけ残す
+        entry["permission_denials"] = [
+            d.get("tool_name") if isinstance(d, dict) else str(d)
+            for d in result.permission_denials][:20]
+    return entry
 
 
 def fail_item(state, item_key, reason):
@@ -571,10 +659,11 @@ def run_translator_step(cfg, state, num: int, workdir: str) -> bool:
             # AI明示を冒頭にちょうど1行付与する
             body = V.linkify(translated, fetch_cfg.get("owner", ""),
                              fetch_cfg.get("repo", ""))
-            final_text = (V.attribution_line(cfg["model"], "translation",
-                                             datetime.now())
+            final_text = (V.attribution_line(display_model(cfg), "translation",
+                                             datetime.now(), run_backend(cfg))
                           + "\n\n" + body.strip("\n") + "\n")
-            a_ok, a_det = V.validate_attribution(final_text, "translation")
+            a_ok, a_det = V.validate_attribution(final_text, "translation",
+                                                 run_backend(cfg))
             det["attribution"] = a_det
             det["postprocess"] = {"linkify": True, "attribution": a_ok}
             if not a_ok:
@@ -621,7 +710,8 @@ def postprocess_final(cfg, final_raw: str, translated_text: str | None,
     fetch_cfg = cfg.get("fetch", {})
     body = V.linkify(body, fetch_cfg.get("owner", ""),
                      fetch_cfg.get("repo", ""))
-    final_text = (V.attribution_line(cfg["model"], "summary", now)
+    final_text = (V.attribution_line(display_model(cfg), "summary", now,
+                                     run_backend(cfg))
                   + "\n\n" + V.add_title(body, title_ja).strip("\n") + "\n")
     return final_text, body, {
         "attribution": True, "linkify": True, "preamble_guard": applied,
@@ -895,18 +985,26 @@ def process_item(cfg, state, num: int) -> None:
                                    bug=is_bug, bug_section=bug_section,
                                    allow_title=bool(title_ja))
     checks["summary_sections"] = {"ok": ok2, **det2}
-    a_ok, a_det = V.validate_attribution(final_text, "summary")
+    a_ok, a_det = V.validate_attribution(final_text, "summary",
+                                         run_backend(cfg))
     checks["attribution"] = {"ok": a_ok, **a_det}
     checks["preamble_guard_final"] = applied
     checks["diff_stats"] = V.diff_stats(draft_text, body,
                                         cfg["diff_change_warn_ratio"])
     ok5, det5 = V.validate_identifiers(final_text, diff_text)
     checks["identifiers"] = {"ok": ok5, **det5}
+    # 検証6：state と run-log の件の合計が一致するか（サービスごとの単位で）
     item_log_total = round(log_item_credits(key), 4)
-    checks["credits_consistent"] = V.credits_consistent(
-        rec["credits_total"], item_log_total)
+    consistent = V.credits_consistent(rec["credits_total"], item_log_total)
     checks["credits_state"] = rec["credits_total"]
     checks["credits_log"] = item_log_total
+    usd_log = round(log_item_total(key, "claude"), 6)
+    if "usd_total" in rec or usd_log:
+        checks["usd_state"] = rec.get("usd_total", 0.0)
+        checks["usd_log"] = usd_log
+        consistent = consistent and V.credits_consistent(
+            rec.get("usd_total", 0.0), usd_log, tol=0.0001)
+    checks["credits_consistent"] = consistent
     ok7, _ = V.validate_plan(plan_text)
     checks["plan_contract"] = ok7
     rec["validation"].update(checks)
@@ -922,7 +1020,7 @@ def process_item(cfg, state, num: int) -> None:
     if not ok5:
         failures.append(f"検証5: 識別子チェック不適合 {det5}")
     if not checks["credits_consistent"]:
-        failures.append("検証6: クレジット集計が state と run-log で不一致")
+        failures.append("検証6: コスト集計（credits / USD）が state と run-log で不一致")
     if not ok7:
         failures.append("検証7: plan.md が契約に合わない")
     if checks["diff_stats"]["warning"]:
@@ -934,8 +1032,9 @@ def process_item(cfg, state, num: int) -> None:
     rec["status"] = "done"
     rec["finished"] = now_iso()
     save_state(state)
+    shown = rec.get(B.total_key(run_backend(cfg)), 0.0) or 0.0
     print(f"    -> done (verdict={rec.get('verdict')}, "
-          f"issues={rec.get('review_issues')}, credits={rec['credits_total']:.2f})")
+          f"issues={rec.get('review_issues')}, {cost_label(cfg, shown)})")
 
 
 # ---------------------------------------------------------------- force rerun (#43)
@@ -958,6 +1057,8 @@ def reset_for_rerun(state, num: int) -> dict:
         "previous_status": old.get("status"),
         "previous_verdict": old.get("verdict"),
         "previous_credits_total": old.get("credits_total"),
+        "previous_usd_total": old.get("usd_total"),
+        "previous_backend": old.get("backend"),
         "previous_finished": old.get("finished"),
     })
     roles = {}
@@ -967,12 +1068,15 @@ def reset_for_rerun(state, num: int) -> dict:
                            "credits": float(r.get("credits", 0.0) or 0.0),
                            "seconds": float(r.get("seconds", 0.0) or 0.0),
                            "attempts": 0, "error": None}
+            # Claude Code の USD も検証6のため引き継ぐ（#51）
+            if "usd" in r:
+                roles[role]["usd"] = float(r.get("usd", 0.0) or 0.0)
     rec = {
         "status": "pending", "roles": roles,
-        "credits_total": round(sum(r["credits"] for r in roles.values()), 4),
         "verdict": None, "validation": {}, "failure": None, "warnings": [],
         "rerun_history": history[-20:],
     }
+    update_item_totals(rec)
     for name in RERUN_FILES:
         path = os.path.join(workdir, name)
         if os.path.isfile(path):
@@ -1128,25 +1232,100 @@ def parse_numbers(text: str | None, flag: str) -> list[int]:
 
 
 # ---------------------------------------------------------------- preflight / backfill
+PREFLIGHT_HINTS = {
+    ("claude", "auth"): (
+        "Claude Code の認証エラーです。ターミナルで `claude` を起動して /login で"
+        "ログインしてから再実行してください（ハーネスは ANTHROPIC_API_KEY を"
+        "子プロセスに渡さないため、保存済みのログインが必要です）。"),
+    ("claude", "rate_limit"): (
+        "Claude Code のレート制限・利用上限に達しています。時間をおいてから"
+        "再実行してください。"),
+    ("claude", "not_found"): (
+        "Claude Code の実行ファイルが見つかりません。Claude Code を導入するか、"
+        "config.json の claude_bin に実パスを書いてください。"),
+    ("claude", "agent"): (
+        "役割定義（.agent.md）を読めません。config.json の agents_dir（既定は"
+        "リポジトリの .github/agents/）を確認してください。"),
+    ("copilot", "auth"): (
+        "GitHub Copilot CLI の認証エラーです。`copilot` を起動してログイン状態を"
+        "確認してください。"),
+    ("copilot", "rate_limit"): (
+        "GitHub Copilot のレート制限・上限に達しています。時間をおいてから"
+        "再実行してください。"),
+    ("copilot", "not_found"): (
+        "Copilot CLI の実行ファイルが見つかりません。config.json の copilot_bin を"
+        "確認してください。"),
+}
+
+
+def check_agent_definitions(cfg) -> str | None:
+    """Claude Code 用：5役割の定義が読めるか（読めなければ理由を返す）。"""
+    from claude_runner import AgentDefinitionError, load_agent
+    adir = B.agents_dir(REPO_ROOT, cfg)
+    for role in ("translator", "planner", "writer", "reviewer", "fixer"):
+        try:
+            load_agent(adir, role)
+        except AgentDefinitionError as e:
+            return str(e)
+    return None
+
+
 def run_preflight(cfg) -> bool:
-    """最小の実呼び出しでログイン疎通を確認する。消費は run-log に残す。"""
+    """最小の実呼び出しでログイン疎通を確認する。消費は run-log に残す。
+
+    認証エラー・レート制限・実行ファイル不在は、サービスごとの案内を出して
+    止める。claude_model が null（CLI 既定）の場合は、ここで応答から実際の
+    モデル名を確定し、以降の AI明示・記録に使う。
+    """
+    backend = run_backend(cfg)
+    label = B.LABELS[backend]
     pf_dir = os.path.join(RUNS_DIR, "_preflight")
     os.makedirs(pf_dir, exist_ok=True)
-    print("事前確認（最小の実呼び出し）...")
-    pf = run_copilot(cfg["copilot_bin"], "Reply with exactly the word: OK",
-                     pf_dir, model=cfg["model"],
-                     timeout=cfg["call_timeout_sec"],
-                     raw_log_path=os.path.join(pf_dir, "stdout-preflight.jsonl"))
-    append_log({"ts": now_iso(), "item": "preflight", "role": "preflight",
-                "attempt": 1, "model": cfg["model"],
-                "credits": round(pf.credits, 4), "tokens": pf.tokens,
-                "seconds": pf.seconds, "ok": pf.ok,
-                "exit_code": pf.exit_code, "error": pf.error or None})
+    if backend == "claude":
+        reason = check_agent_definitions(cfg)
+        if reason:
+            print(f"事前確認に失敗しました。本実行に入りません: {reason}")
+            print("  → " + PREFLIGHT_HINTS[("claude", "agent")])
+            return False
+    print(f"事前確認（{label}・最小の実呼び出し）...")
+    ext = "json" if backend == "claude" else "jsonl"
+    pf = invoke_ai(cfg, "Reply with exactly the word: OK", pf_dir,
+                   raw_log=os.path.join(pf_dir, f"stdout-preflight.{ext}"))
+    model = pf.model or display_model(cfg) or ""
+    append_log(log_entry("preflight", "preflight", 1, backend, model, pf))
     if not pf.ok:
-        print(f"事前確認に失敗しました。本実行に入りません: {pf.error}")
+        print(f"事前確認に失敗しました（{label}）。本実行に入りません: {pf.error}")
+        hint = PREFLIGHT_HINTS.get((backend, pf.fatal_kind))
+        if hint:
+            print("  → " + hint)
         return False
-    print(f"事前確認 OK (credits={pf.credits:.2f})")
+    if backend == "claude" and not run_model(cfg) and pf.model:
+        # 呼び出しは --model なし（CLI 既定）のまま、記録・AI明示に使う名前だけ確定する
+        cfg["detected_model"] = pf.model
+        print(f"  claude_model 未指定のため、CLI 既定のモデル（応答では {pf.model}）を使います")
+    print(f"事前確認 OK ({label} / {display_model(cfg) or 'CLI 既定'}, "
+          f"{B.fmt_cost(pf.cost, backend)})")
     return True
+
+
+def check_budget(cfg, spent: float, warned: bool, what: str) -> tuple[str, bool]:
+    """予算ガード。("stop"|"warn"|"ok", 警告済みか) を返し、メッセージを出す。
+
+    spent・しきい値はこの実行の AI サービスの単位（credits / USD）。
+    """
+    backend = run_backend(cfg)
+    warn, stop = B.budget_for(cfg, backend)
+    if spent >= stop:
+        print(f"予算ガード STOP: {what} {B.fmt_cost(spent, backend)} が"
+              f"停止ライン {B.fmt_cost(stop, backend)}（{B.LABELS[backend]}）に"
+              "達したため停止します。")
+        return "stop", warned
+    if spent >= warn and not warned:
+        print(f"予算ガード WARN: {what} {B.fmt_cost(spent, backend)} が"
+              f"警告ライン {B.fmt_cost(warn, backend)}（{B.LABELS[backend]}）を"
+              "超えました。続行します。")
+        return "warn", True
+    return "ok", warned
 
 
 def backfill_translate(cfg, state, args) -> int:
@@ -1170,23 +1349,19 @@ def backfill_translate(cfg, state, args) -> int:
     print(f"翻訳補完の対象 {len(targets)} 件: {targets}")
     if not targets:
         return 0
-    baseline = log_total_credits()
+    backend = run_backend(cfg)
+    baseline = log_total(backend)
     if not run_preflight(cfg):
         return 2
     warned = False
     done_n = failed_n = 0
     for i, num in enumerate(targets, 1):
-        session = log_total_credits() - baseline
-        if session >= cfg["budget_stop_credits"]:
-            print(f"予算ガード STOP: 補完実行の累積 {session:.2f} credits が"
-                  f"停止ライン {cfg['budget_stop_credits']} に達したため停止します。")
+        session = log_total(backend) - baseline
+        verdict, warned = check_budget(cfg, session, warned, "補完実行の累積")
+        if verdict == "stop":
             break
-        if session >= cfg["budget_warn_credits"] and not warned:
-            warned = True
-            print(f"予算ガード WARN: 補完実行の累積 {session:.2f} credits が"
-                  f"警告ライン {cfg['budget_warn_credits']} を超えました。続行します。")
         print(f"[{i}/{len(targets)}] issue #{num} 翻訳補完 "
-              f"(補完実行の累積 {session:.2f} credits)")
+              f"(補完実行の累積 {cost_label(cfg, session)})")
         wd = os.path.join(RUNS_DIR, f"{num}")
         try:
             ok = run_translator_step(cfg, state, num, wd)
@@ -1200,9 +1375,9 @@ def backfill_translate(cfg, state, args) -> int:
             failed_n += 1
             print(f"    !! 翻訳が完了しませんでした（理由は state の "
                   f"translation に記録）")
-    session = log_total_credits() - baseline
+    session = log_total(backend) - baseline
     print(f"翻訳補完 終了: 成功 {done_n} 件 / 失敗 {failed_n} 件 / "
-          f"補完実行の消費 {session:.2f} credits")
+          f"補完実行の消費 {cost_label(cfg, session)}")
     return 0
 
 
@@ -1236,23 +1411,19 @@ def retranslate_titles(cfg, state, args) -> int:
     print(f"タイトル再翻訳の対象 {len(targets)} 件: {targets}")
     if not targets:
         return 0
-    baseline = log_total_credits()
+    backend = run_backend(cfg)
+    baseline = log_total(backend)
     if not run_preflight(cfg):
         return 2
     warned = False
     done_n = failed_n = 0
     for i, num in enumerate(targets, 1):
-        session = log_total_credits() - baseline
-        if session >= cfg["budget_stop_credits"]:
-            print(f"予算ガード STOP: 再実行の累積 {session:.2f} credits が"
-                  f"停止ライン {cfg['budget_stop_credits']} に達したため停止します。")
+        session = log_total(backend) - baseline
+        verdict, warned = check_budget(cfg, session, warned, "再実行の累積")
+        if verdict == "stop":
             break
-        if session >= cfg["budget_warn_credits"] and not warned:
-            warned = True
-            print(f"予算ガード WARN: 再実行の累積 {session:.2f} credits が"
-                  f"警告ライン {cfg['budget_warn_credits']} を超えました。続行します。")
         print(f"[{i}/{len(targets)}] issue #{num} タイトル再翻訳 "
-              f"(再実行の累積 {session:.2f} credits)")
+              f"(再実行の累積 {cost_label(cfg, session)})")
         wd = os.path.join(RUNS_DIR, f"{num}")
         tp = os.path.join(wd, "translated.md")
         bak = tp + ".pre-titlefix.bak"
@@ -1281,9 +1452,9 @@ def retranslate_titles(cfg, state, args) -> int:
             failed_n += 1
             print("    !! 再翻訳が完了しなかったため従前の翻訳を復元しました"
                   "（詳細は run-log を参照）")
-    session = log_total_credits() - baseline
+    session = log_total(backend) - baseline
     print(f"タイトル再翻訳 終了: 成功 {done_n} 件 / 失敗 {failed_n} 件 / "
-          f"再実行の消費 {session:.2f} credits")
+          f"再実行の消費 {cost_label(cfg, session)}")
     return 0
 
 
@@ -1317,6 +1488,9 @@ def main() -> int:
                          "翻訳から再実行する（成果物は上書き。カンマ区切り）")
     ap.add_argument("--target", type=str, default=None,
                     help="対象の name（config の targets。省略時は先頭の対象）")
+    ap.add_argument("--backend", type=str, default=None,
+                    help="AI サービス copilot / claude（config の backend より"
+                         "優先。省略時は config、無ければ copilot）")
     args = ap.parse_args()
 
     try:
@@ -1324,9 +1498,21 @@ def main() -> int:
     except T.TargetError as e:
         print(f"対象を解決できません: {e}")
         return 2
+    try:
+        backend = B.resolve_backend(cfg, args.backend)
+    except B.BackendError as e:
+        print(f"AI サービスを解決できません: {e}")
+        return 2
+    cfg["backend"] = backend
+    cfg["run_model"] = B.model_for(cfg, backend)
     print(f"対象: {target['name']} ({target['owner']}/{target['repo']} "
           f"milestone={target['milestone']} state={target['state']})")
+    if not args.fetch_only:
+        print(f"AI サービス: {B.LABELS[backend]}"
+              f"（モデル {cfg['run_model'] or 'CLI 既定'}、"
+              f"予算の単位 {B.unit_label(backend)}）")
     cfg["copilot_bin"] = resolve_copilot_bin(cfg)
+    cfg["claude_bin"] = resolve_claude_bin(cfg)
     if args.runs_dir:
         RUNS_DIR = os.path.join(HERE, args.runs_dir)
     else:
@@ -1390,7 +1576,13 @@ def main() -> int:
         if by_artifact:
             print(f"  うち成果物（final.md）から完了と判定 {len(by_artifact)} 件"
                   f"（state.json に完了の記録なし）: {by_artifact}")
-        print(f"累積クレジット (run-log): {log_total_credits():.2f}")
+        # サービスごとに単位を分けて表示する（混ぜて合計しない）
+        for b in B.BACKENDS:
+            w, s = B.budget_for(cfg, b)
+            mark = " ← 今回の AI サービス" if b == backend else ""
+            print(f"累積 {B.LABELS[b]} (run-log): "
+                  f"{B.fmt_cost(log_total(b), b)}"
+                  f"（warn {B.fmt_cost(w, b)} / stop {B.fmt_cost(s, b)}）{mark}")
         return 0
 
     if args.reset_failed:
@@ -1430,8 +1622,11 @@ def main() -> int:
     if forced:
         print("強制再実行（再取得→状態初期化→翻訳から。成果物は上書き）: "
               f"{[n for n in todo if n in forced]}")
-    print(f"開始時点の累積クレジット: {log_total_credits():.2f} "
-          f"(warn {cfg['budget_warn_credits']} / stop {cfg['budget_stop_credits']})")
+    # 予算ガードはこの実行の AI サービスの累計・しきい値・単位で判定する（#51）
+    warn_line, stop_line = B.budget_for(cfg, backend)
+    print(f"開始時点の累積（{B.LABELS[backend]}）: "
+          f"{cost_label(cfg, log_total(backend))} "
+          f"(warn {cost_label(cfg, warn_line)} / stop {cost_label(cfg, stop_line)})")
     if not todo:
         return 0
 
@@ -1439,23 +1634,28 @@ def main() -> int:
     if not run_preflight(cfg):
         return 2
 
-    if log_total_credits() >= cfg["budget_stop_credits"]:
+    if log_total(backend) >= stop_line:
         print("予算ガード: 累積が stop ラインに達しているため開始しません。")
         return 3
 
+    # state の警告済みフラグもサービスごと（copilot は従来のキー）
+    warned_key = ("budget_warned" if backend == "copilot"
+                  else f"budget_warned_{backend}")
+    state["last_run"] = {"backend": backend, "model": display_model(cfg),
+                         "started": now_iso()}
+    save_state(state)
     for i, num in enumerate(todo, 1):
-        total = log_total_credits()
-        if total >= cfg["budget_stop_credits"]:
-            print(f"予算ガード STOP: 累積 {total:.2f} credits が停止ライン "
-                  f"{cfg['budget_stop_credits']} に達したため、新規の件に入らず停止します。")
+        total = log_total(backend)
+        verdict, warned = check_budget(cfg, total, bool(state.get(warned_key)),
+                                       "累積")
+        if verdict == "stop":
+            print("  新規の件に入らず停止します。")
             return 3
-        if total >= cfg["budget_warn_credits"] and not state.get("budget_warned"):
-            state["budget_warned"] = True
+        if verdict == "warn":
+            state[warned_key] = True
             save_state(state)
-            print(f"予算ガード WARN: 累積 {total:.2f} credits が警告ライン "
-                  f"{cfg['budget_warn_credits']} を超えました。続行します。")
         print(f"[{i}/{len(todo)}] issue #{num} "
-              f"(累積 {total:.2f} credits)")
+              f"(累積 {cost_label(cfg, total)})")
         if num in forced:
             # 事前確認・予算ガードを通った後、この件に入る直前に再取得と
             # 初期化を行う（途中で止まった場合、未着手の件は元のまま残る）
@@ -1476,9 +1676,10 @@ def main() -> int:
             print("中断されました。状態は保存済みです。")
             return 130
 
-    total = log_total_credits()
+    total = log_total(backend)
     counts, _by_artifact = status_counts(state, all_items)
-    print(f"終了: 状態 {counts} / 累積クレジット {total:.2f}")
+    print(f"終了: 状態 {counts} / 累積（{B.LABELS[backend]}） "
+          f"{cost_label(cfg, total)}")
     return 0
 
 
