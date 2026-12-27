@@ -117,7 +117,7 @@ def default_runs_dir(cfg: dict) -> str:
 
 
 def _resolve_bin(configured: str, default_name: str) -> str:
-    """実行ファイル名を実行可能なパスに解決する（copilot_bin / claude_bin 共通）。
+    """実行ファイル名を実行可能なパスに解決する（backends.<サービス>.bin 共通）。
 
     既定値は default_name（PATH 経由）。PATH にない環境では、よくある導入先
     ~/.local/bin/<default_name> を探し、見つかればそれを使う。絶対パス指定の
@@ -136,14 +136,16 @@ def _resolve_bin(configured: str, default_name: str) -> str:
     return configured
 
 
-def resolve_copilot_bin(cfg: dict) -> str:
-    """config の copilot_bin（既定 "copilot"）を解決する。"""
-    return _resolve_bin(cfg.get("copilot_bin") or "copilot", "copilot")
+def resolve_bin(cfg: dict, backend: str) -> str:
+    """backend の実行ファイル（backends.<サービス>.bin。既定はサービス名）を解決する。"""
+    return _resolve_bin(B.bin_for(cfg, backend), backend)
 
 
-def resolve_claude_bin(cfg: dict) -> str:
-    """config の claude_bin（既定 "claude"）を copilot_bin と同じ方式で解決する。"""
-    return _resolve_bin(cfg.get("claude_bin") or "claude", "claude")
+def run_settings(cfg: dict) -> dict:
+    """この実行のサービス設定（main で解決済みの値。無ければ config から）。"""
+    if "run_settings" in cfg:
+        return cfg["run_settings"]
+    return B.backend_settings(cfg, run_backend(cfg))
 
 
 def run_backend(cfg: dict) -> str:
@@ -162,7 +164,7 @@ def run_model(cfg: dict) -> str | None:
 def display_model(cfg: dict) -> str | None:
     """AI明示・記録に書くモデル名。
 
-    指定モデル（run_model）が無い（claude_model が null で CLI 既定に任せる）
+    指定モデル（run_model）が無い（backends.claude.model が null で CLI 既定に任せる）
     場合は、事前確認の応答から分かった実際のモデル名（detected_model）。
     呼び出しには --model を付けないまま（CLI 既定に任せる）にする。
     """
@@ -179,7 +181,8 @@ def load_state(cfg: dict) -> dict:
             return json.load(f)
     return {
         "version": 1,
-        "model": cfg["model"],
+        # 従来どおり Copilot のモデル名（旧 config の model）を記録する
+        "model": B.model_for(cfg, "copilot"),
         "created": now_iso(),
         "budget_warned": False,
         "items": {},
@@ -559,16 +562,17 @@ def update_item_totals(rec: dict) -> None:
 def invoke_ai(cfg, prompt, workdir, *, agent=None, allow=(), deny=(),
               raw_log=None):
     """この実行の AI サービスで1回呼び出す（runner の切り替え点）。"""
+    s = run_settings(cfg)
     if run_backend(cfg) == "claude":
         return run_claude(
-            cfg["claude_bin"], prompt, workdir,
+            s["bin"], prompt, workdir,
             agent=agent, agents_dir=B.agents_dir(REPO_ROOT, cfg),
             model=run_model(cfg), allow_tools=allow, deny_tools=deny,
             timeout=cfg["call_timeout_sec"], raw_log_path=raw_log,
-            role_prompt_setting=cfg.get("claude_role_prompt") or "auto",
-            extra_args=tuple(cfg.get("claude_extra_args") or ()))
+            role_prompt_setting=s["role_prompt"],
+            extra_args=tuple(s["extra_args"]))
     return run_copilot(
-        cfg["copilot_bin"], prompt, workdir,
+        s["bin"], prompt, workdir,
         agent=agent, model=run_model(cfg),
         allow_tools=allow, deny_tools=deny,
         timeout=cfg["call_timeout_sec"], raw_log_path=raw_log)
@@ -1242,7 +1246,7 @@ PREFLIGHT_HINTS = {
         "再実行してください。"),
     ("claude", "not_found"): (
         "Claude Code の実行ファイルが見つかりません。Claude Code を導入するか、"
-        "config.json の claude_bin に実パスを書いてください。"),
+        "config.json の backends.claude.bin に実パスを書いてください。"),
     ("claude", "agent"): (
         "役割定義（.agent.md）を読めません。config.json の agents_dir（既定は"
         "リポジトリの .github/agents/）を確認してください。"),
@@ -1253,7 +1257,7 @@ PREFLIGHT_HINTS = {
         "GitHub Copilot のレート制限・上限に達しています。時間をおいてから"
         "再実行してください。"),
     ("copilot", "not_found"): (
-        "Copilot CLI の実行ファイルが見つかりません。config.json の copilot_bin を"
+        "Copilot CLI の実行ファイルが見つかりません。config.json の backends.copilot.bin を"
         "確認してください。"),
 }
 
@@ -1274,7 +1278,7 @@ def run_preflight(cfg) -> bool:
     """最小の実呼び出しでログイン疎通を確認する。消費は run-log に残す。
 
     認証エラー・レート制限・実行ファイル不在は、サービスごとの案内を出して
-    止める。claude_model が null（CLI 既定）の場合は、ここで応答から実際の
+    止める。backends.claude.model が null（CLI 既定）の場合は、ここで応答から実際の
     モデル名を確定し、以降の AI明示・記録に使う。
     """
     backend = run_backend(cfg)
@@ -1302,7 +1306,7 @@ def run_preflight(cfg) -> bool:
     if backend == "claude" and not run_model(cfg) and pf.model:
         # 呼び出しは --model なし（CLI 既定）のまま、記録・AI明示に使う名前だけ確定する
         cfg["detected_model"] = pf.model
-        print(f"  claude_model 未指定のため、CLI 既定のモデル（応答では {pf.model}）を使います")
+        print(f"  backends.claude.model 未指定のため、CLI 既定のモデル（応答では {pf.model}）を使います")
     print(f"事前確認 OK ({label} / {display_model(cfg) or 'CLI 既定'}, "
           f"{B.fmt_cost(pf.cost, backend)})")
     return True
@@ -1503,16 +1507,21 @@ def main() -> int:
     except B.BackendError as e:
         print(f"AI サービスを解決できません: {e}")
         return 2
+    try:
+        # 全サービスの設定を検査する（--status などで両方の予算を使うため）
+        settings = B.check_config(cfg)[backend]
+    except B.BackendConfigError as e:
+        print(f"AI サービスの設定が不正です: {e}")
+        return 2
     cfg["backend"] = backend
-    cfg["run_model"] = B.model_for(cfg, backend)
+    cfg["run_model"] = settings["model"]
     print(f"対象: {target['name']} ({target['owner']}/{target['repo']} "
           f"milestone={target['milestone']} state={target['state']})")
     if not args.fetch_only:
         print(f"AI サービス: {B.LABELS[backend]}"
               f"（モデル {cfg['run_model'] or 'CLI 既定'}、"
               f"予算の単位 {B.unit_label(backend)}）")
-    cfg["copilot_bin"] = resolve_copilot_bin(cfg)
-    cfg["claude_bin"] = resolve_claude_bin(cfg)
+    cfg["run_settings"] = {**settings, "bin": resolve_bin(cfg, backend)}
     if args.runs_dir:
         RUNS_DIR = os.path.join(HERE, args.runs_dir)
     else:
