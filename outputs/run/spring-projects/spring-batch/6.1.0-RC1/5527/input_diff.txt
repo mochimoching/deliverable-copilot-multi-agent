@@ -1,0 +1,100 @@
+Issue #5527: Misleading logs in scan mode without retries
+Reference: PR #5530 (2026-09-09T09:40:41Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5530
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+index c85fd19d9f..f64423e581 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+@@ -498,7 +498,6 @@ private void processChunkConcurrently(TransactionStatus status, StepContribution
+ 			stepExecution.incrementCommitCount();
+ 		}
+ 		catch (Exception e) {
+-			logger.error("Rolling back chunk transaction", e);
+ 			status.setRollbackOnly();
+ 			stepExecution.incrementRollbackCount();
+ 
+@@ -509,6 +508,7 @@ private void processChunkConcurrently(TransactionStatus status, StepContribution
+ 				logger.info("Rollback complete, scan will execute in next transaction");
+ 				return;
+ 			}
++			logger.error("Rolling back chunk transaction", e);
+ 
+ 			// a scan attempt itself failed: the pending item has already been polled off
+ 			// the scan queue, so carrying on would silently lose it. Fail the step
+@@ -570,7 +570,6 @@ private void processChunkSequentially(TransactionStatus status, StepContribution
+ 			stepExecution.incrementCommitCount();
+ 		}
+ 		catch (Exception e) {
+-			logger.error("Rolling back chunk transaction", e);
+ 			status.setRollbackOnly();
+ 			stepExecution.incrementRollbackCount();
+ 
+@@ -582,6 +581,7 @@ private void processChunkSequentially(TransactionStatus status, StepContribution
+ 				logger.info("Rollback complete, scan will execute in next transaction");
+ 				return;
+ 			}
++			logger.error("Rolling back chunk transaction", e);
+ 
+ 			// a scan attempt itself failed: the pending item has already been polled off
+ 			// the scan queue, so carrying on would silently lose it. Fail the step
+@@ -859,7 +859,7 @@ private void writeChunk(Chunk<O> chunk, List<ScanItem<I, O>> scanItems, StepCont
+ 			}
+ 			else if (this.faultTolerant && exception instanceof RetryException retryException
+ 					&& this.skipPolicy.shouldSkip(retryException.getCause(), -1)) {
+-				logger.info("Retry exhausted, entering scan mode for next transaction", retryException);
++				logger.debug("Skipped item encountered, entering scan mode for next transaction");
+ 				this.chunkTracker.get().enterScanMode(scanItems);
+ 			}
+ 			else {
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepScanModeChunkListenerTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepScanModeChunkListenerTests.java
+index bee92cec8f..1d53abf2a1 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepScanModeChunkListenerTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepScanModeChunkListenerTests.java
+@@ -20,6 +20,11 @@
+ 
+ import org.junit.jupiter.api.Test;
+ 
++import org.apache.logging.log4j.Level;
++import org.apache.logging.log4j.LogManager;
++import org.apache.logging.log4j.core.Logger;
++import org.apache.logging.log4j.core.appender.ListAppender;
++
+ import org.springframework.batch.core.BatchStatus;
+ import org.springframework.batch.core.configuration.annotation.EnableBatchProcessing;
+ import org.springframework.batch.core.job.Job;
+@@ -231,6 +236,32 @@ void testNoItemIsLostWhenTheStepCompletes() throws Exception {
+ 				stepExecution.getWriteCount() + stepExecution.getWriteSkipCount() + stepExecution.getFilterCount());
+ 	}
+ 
++	@Test
++	void testExpectedScanFailureIsNotLoggedAsAnErrorOrRetryExhaustion() throws Exception {
++		Logger logger = (Logger) LogManager.getLogger(ChunkOrientedStep.class);
++		ListAppender appender = new ListAppender("scan-mode-test");
++		appender.start();
++		Level previousLevel = logger.getLevel();
++		logger.addAppender(appender);
++		logger.setLevel(Level.DEBUG);
++		try {
++			JobExecution jobExecution = run(step(new RecordingChunkListener(), false));
++			assertEquals(BatchStatus.COMPLETED, jobExecution.getStepExecutions().iterator().next().getStatus());
++			assertTrue(appender.getEvents()
++				.stream()
++				.noneMatch(event -> event.getLevel() == Level.ERROR
++						&& event.getMessage().getFormattedMessage().contains("Rolling back chunk transaction")));
++			assertTrue(appender.getEvents()
++				.stream()
++				.noneMatch(event -> event.getMessage().getFormattedMessage().contains("Retry exhausted")));
++		}
++		finally {
++			logger.removeAppender(appender);
++			logger.setLevel(previousLevel);
++			appender.stop();
++		}
++	}
++
+ 	/*
+ 	 * A step of 3 items where the write of items 2 and 3 fails, so that the chunk is
+ 	 * rolled back and scanned one item per transaction. Input and output types differ, to
+

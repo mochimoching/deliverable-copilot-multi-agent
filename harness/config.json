@@ -1,5 +1,5 @@
 {
- "budget_stop_credits": 600,
+ "budget_stop_credits": 1200,
  "budget_warn_credits": 300,
  "bug_section": "バグの発生タイミング",
  "call_timeout_sec": 900,
@@ -17,7 +17,7 @@
   "max_comments": 20,
   "max_diff_size": 50000,
   "max_issues": 100,
-  "milestone": "6.1.0-RC1",
+  "milestone": "6.1.1",
   "order": "asc",
   "owner": "spring-projects",
   "repo": "spring-batch",

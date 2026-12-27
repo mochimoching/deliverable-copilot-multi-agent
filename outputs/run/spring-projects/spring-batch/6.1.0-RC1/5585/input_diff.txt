@@ -1,0 +1,356 @@
+Issue #5585: listener exceptions are skippable in scan mode but fatal elsewhere
+Reference: Commit 9a2ad579e74f (2026-10-12T11:21:34Z)
+URL: https://github.com/spring-projects/spring-batch/commit/9a2ad579e74f9782caecb838525a88b6032d7198
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemProcessListener.java b/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemProcessListener.java
+index b6e4b0ff77..100d2f5230 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemProcessListener.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemProcessListener.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -24,6 +24,13 @@
+  * notified before and after an item is passed to the {@link ItemProcessor} and in the
+  * event of any exceptions thrown by the processor.
+  *
++ * <p>
++ * <em>Note: </em> This listener is not designed to throw exceptions. Errors must be
++ * handled in the implementation. An exception thrown by one of its methods is not
++ * considered as a processing failure: it is never subject to the skip or retry policies
++ * of a fault-tolerant step and it terminates the step.
++ * </p>
++ *
+  * @author Dave Syer
+  * @author Mahmoud Ben Hassine
+  *
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemReadListener.java b/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemReadListener.java
+index f709838e06..342a284db0 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemReadListener.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemReadListener.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -20,6 +20,13 @@
+ /**
+  * Listener interface around the reading of an item.
+  *
++ * <p>
++ * <em>Note: </em> This listener is not designed to throw exceptions. Errors must be
++ * handled in the implementation. An exception thrown by one of its methods is not
++ * considered as a read failure: it is never subject to the skip or retry policies of a
++ * fault-tolerant step and it terminates the step.
++ * </p>
++ *
+  * @author Lucas Ward
+  * @author Mahmoud Ben Hassine
+  *
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemWriteListener.java b/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemWriteListener.java
+index d67bb207a6..8e4b9abb9d 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemWriteListener.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/listener/ItemWriteListener.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -34,6 +34,13 @@
+  * perform any logic that participates in a transaction when using this listener.
+  * </p>
+  *
++ * <p>
++ * <em>Note: </em> This listener is not designed to throw exceptions. Errors must be
++ * handled in the implementation. An exception thrown by one of its methods is not
++ * considered as a write failure: it is never subject to the skip or retry policies of a
++ * fault-tolerant step and it terminates the step.
++ * </p>
++ *
+  * @author Lucas Ward
+  * @author Mahmoud Ben Hassine
+  *
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+index ff688f0b47..42cb91a737 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+@@ -1036,8 +1036,18 @@ private Chunk<O> scan(ScanItem<I, O> scanItem, StepContribution contribution, Tr
+ 			return new Chunk<>();
+ 		}
+ 		Chunk<O> singleItemChunk = new Chunk<>(item);
++		// listeners are not designed to throw: an exception thrown by one of them is
++		// not a write failure of the item, so it is kept out of the try block below and
++		// is never checked against the skip policy. It fails the step, as it does when
++		// the chunk is written in writeChunk().
+ 		try {
+ 			this.compositeItemWriteListener.beforeWrite(singleItemChunk);
++		}
++		catch (Exception listenerException) {
++			notifyChunkError(listenerException, singleItemChunk);
++			throw listenerException;
++		}
++		try {
+ 			this.itemWriter.write(singleItemChunk);
+ 			// see the equivalent check in writeChunk(): the write may return normally
+ 			// even though the transaction has independently been marked rollback-only
+@@ -1046,7 +1056,6 @@ private Chunk<O> scan(ScanItem<I, O> scanItem, StepContribution contribution, Tr
+ 						"The scanned item write completed without an exception, but the transaction is rollback-only");
+ 			}
+ 			contribution.incrementWriteCount(singleItemChunk.size());
+-			this.compositeItemWriteListener.afterWrite(singleItemChunk);
+ 		}
+ 		catch (Exception exception) {
+ 			// the chunk listener is notified from here rather than from the caller's
+@@ -1060,6 +1069,7 @@ private Chunk<O> scan(ScanItem<I, O> scanItem, StepContribution contribution, Tr
+ 				contribution.getStepExecution().incrementRollbackCount();
+ 				status.setRollbackOnly();
+ 				notifyChunkError(exception, singleItemChunk);
++				return singleItemChunk;
+ 			}
+ 			else {
+ 				logger.error("Failed to write item: " + item, exception);
+@@ -1068,6 +1078,13 @@ private Chunk<O> scan(ScanItem<I, O> scanItem, StepContribution contribution, Tr
+ 				throw new NonSkippableWriteException("Skip policy rejected skipping item", exception);
+ 			}
+ 		}
++		try {
++			this.compositeItemWriteListener.afterWrite(singleItemChunk);
++		}
++		catch (Exception listenerException) {
++			notifyChunkError(listenerException, singleItemChunk);
++			throw listenerException;
++		}
+ 		return singleItemChunk;
+ 	}
+ 
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
+index 34eac0fddf..eec2e8f0e9 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
+@@ -15,6 +15,7 @@
+  */
+ package org.springframework.batch.core.step.item;
+ 
++import java.util.ArrayList;
+ import java.util.Iterator;
+ import java.util.List;
+ import java.util.concurrent.atomic.AtomicInteger;
+@@ -22,6 +23,7 @@
+ import org.junit.jupiter.api.Assertions;
+ import org.junit.jupiter.api.Test;
+ 
++import org.springframework.batch.core.BatchStatus;
+ import org.springframework.batch.core.ExitStatus;
+ import org.springframework.batch.core.annotation.AfterStep;
+ import org.springframework.batch.core.annotation.BeforeStep;
+@@ -31,6 +33,8 @@
+ import org.springframework.batch.core.job.JobExecution;
+ import org.springframework.batch.core.job.JobInstance;
+ import org.springframework.batch.core.job.parameters.JobParameters;
++import org.springframework.batch.core.listener.ChunkListener;
++import org.springframework.batch.core.listener.ItemWriteListener;
+ import org.springframework.batch.core.repository.JobRepository;
+ import org.springframework.batch.core.repository.support.ResourcelessJobRepository;
+ import org.springframework.batch.core.step.FatalStepExecutionException;
+@@ -615,4 +619,173 @@ void testProcessSkipCountAccuracyInSequentialMode() throws Exception {
+ 				"Sequential mode should have accurate process skip count");
+ 	}
+ 
++	@Test
++	void testListenerExceptionOnChunkWriteIsNotSkippable() throws Exception {
++		// given: a listener bug on the first write of the chunk containing "b"
++		ItemWriteListener<String> beforeWriteBug = new ItemWriteListener<>() {
++			@Override
++			public void beforeWrite(Chunk<? extends String> items) {
++				if (items.getItems().contains("b")) {
++					throw new IllegalStateException("beforeWrite bug");
++				}
++			}
++		};
++		ItemWriteListener<String> afterWriteBug = new ItemWriteListener<>() {
++			@Override
++			public void afterWrite(Chunk<? extends String> items) {
++				if (items.getItems().contains("b")) {
++					throw new IllegalStateException("afterWrite bug");
++				}
++			}
++		};
++		ItemWriteListener<String> onWriteErrorBug = new ItemWriteListener<>() {
++			@Override
++			public void onWriteError(Exception exception, Chunk<? extends String> items) {
++				throw new IllegalStateException("onWriteError bug");
++			}
++		};
++		ItemWriter<String> workingWriter = items -> {
++		};
++		// onWriteError is only called if the write fails
++		ItemWriter<String> failingWriter = items -> {
++			if (items.getItems().contains("b")) {
++				throw new IllegalArgumentException("write failure");
++			}
++		};
++
++		for (boolean concurrent : new boolean[] { false, true }) {
++			assertListenerBugFailsStep(workingWriter, beforeWriteBug, concurrent);
++			assertListenerBugFailsStep(workingWriter, afterWriteBug, concurrent);
++			assertListenerBugFailsStep(failingWriter, onWriteErrorBug, concurrent);
++		}
++	}
++
++	private void assertListenerBugFailsStep(ItemWriter<String> writer, ItemWriteListener<String> listener,
++			boolean concurrent) throws Exception {
++		// when
++		StepExecution stepExecution = execute(writer, listener, null, concurrent);
++
++		// then
++		assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
++		assertEquals(0, stepExecution.getWriteSkipCount());
++		assertInstanceOf(FatalStepExecutionException.class, stepExecution.getFailureExceptions().get(0));
++	}
++
++	@Test
++	void testListenerExceptionInScanIsNotSkippable() throws Exception {
++		// given: the chunk write fails, which triggers a scan; the listener fails for "b"
++		// when "b" is written on its own
++		ItemWriter<String> writer = items -> {
++			if (items.size() > 1 && items.getItems().contains("b")) {
++				throw new IllegalArgumentException("write failure");
++			}
++		};
++		List<ItemWriteListener<String>> listeners = List.of(new ItemWriteListener<>() {
++			@Override
++			public void beforeWrite(Chunk<? extends String> items) {
++				if (items.size() == 1 && items.getItems().contains("b")) {
++					throw new IllegalStateException("beforeWrite bug in scan");
++				}
++			}
++		}, new ItemWriteListener<>() {
++			@Override
++			public void afterWrite(Chunk<? extends String> items) {
++				if (items.size() == 1 && items.getItems().contains("b")) {
++					throw new IllegalStateException("afterWrite bug in scan");
++				}
++			}
++		});
++
++		for (boolean concurrent : new boolean[] { false, true }) {
++			for (ItemWriteListener<String> listener : listeners) {
++				// when
++				StepExecution stepExecution = execute(writer, listener, null, concurrent);
++
++				// then: the listener exception fails the step instead of skipping "b"
++				assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
++				assertEquals(0, stepExecution.getWriteSkipCount());
++				Throwable failure = stepExecution.getFailureExceptions().get(0);
++				assertInstanceOf(FatalStepExecutionException.class, failure);
++				assertEquals("Unable to process chunk during scan", failure.getMessage());
++			}
++		}
++	}
++
++	@Test
++	void testChunkListenerIsNotifiedOfListenerExceptionInScan() throws Exception {
++		// given
++		ItemWriter<String> writer = items -> {
++			if (items.size() > 1 && items.getItems().contains("b")) {
++				throw new IllegalArgumentException("write failure");
++			}
++		};
++		ItemWriteListener<String> writeListener = new ItemWriteListener<>() {
++			@Override
++			public void afterWrite(Chunk<? extends String> items) {
++				if (items.size() == 1 && items.getItems().contains("b")) {
++					throw new IllegalStateException("afterWrite bug in scan");
++				}
++			}
++		};
++		List<Exception> chunkErrors = new ArrayList<>();
++		ChunkListener<String, String> chunkListener = new ChunkListener<>() {
++			@Override
++			public void onChunkError(Exception exception, Chunk<String> chunk) {
++				chunkErrors.add(exception);
++			}
++		};
++
++		// when
++		StepExecution stepExecution = execute(writer, writeListener, chunkListener, false);
++
++		// then: once for the failed chunk write, once for the listener exception
++		assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
++		assertEquals(2, chunkErrors.size());
++		assertEquals("afterWrite bug in scan", chunkErrors.get(1).getMessage());
++	}
++
++	@Test
++	void testWriteFailureInScanIsStillSkippable() throws Exception {
++		// given: "b" can never be written, no listener bug
++		ItemWriter<String> writer = items -> {
++			if (items.getItems().contains("b")) {
++				throw new IllegalArgumentException("write failure");
++			}
++		};
++
++		for (boolean concurrent : new boolean[] { false, true }) {
++			// when
++			StepExecution stepExecution = execute(writer, new ItemWriteListener<>() {
++			}, null, concurrent);
++
++			// then
++			assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++			assertEquals(1, stepExecution.getWriteSkipCount());
++			assertEquals(5, stepExecution.getWriteCount());
++		}
++	}
++
++	private StepExecution execute(ItemWriter<String> writer, ItemWriteListener<String> writeListener,
++			ChunkListener<String, String> chunkListener, boolean concurrent) throws Exception {
++		ChunkOrientedStep<String, String> step = new ChunkOrientedStep<>("step", 3,
++				new ListItemReader<>(List.of("a", "b", "c", "d", "e", "f")), writer, new ResourcelessJobRepository());
++		step.setTransactionManager(new ResourcelessTransactionManager());
++		step.setFaultTolerant(true);
++		step.setRetryPolicy(RetryPolicy.withMaxRetries(0));
++		step.setSkipPolicy((throwable, skipCount) -> true);
++		step.registerItemWriteListener(writeListener);
++		if (chunkListener != null) {
++			step.registerChunkListener(chunkListener);
++		}
++		if (concurrent) {
++			step.setTaskExecutor(new SimpleAsyncTaskExecutor());
++		}
++		step.afterPropertiesSet();
++
++		JobExecution jobExecution = new JobExecution(1L, new JobInstance(1L, "job"), new JobParameters());
++		StepExecution stepExecution = new StepExecution(1L, "step", jobExecution);
++		step.execute(stepExecution);
++		return stepExecution;
++	}
++
+ }
+diff --git a/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/intercepting-execution.adoc b/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/intercepting-execution.adoc
+index ca7028109c..2cbc045b06 100644
+--- a/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/intercepting-execution.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/intercepting-execution.adoc
+@@ -14,6 +14,14 @@ recommend that you declare the listeners at the level at which its function appl
+ or, if it is multi-featured (such as `StepExecutionListener` and `ItemReadListener`),
+ declare it at the most granular level where it applies.
+ 
++[NOTE]
++====
++Step listeners are not designed to throw exceptions: none of the listener methods declares
++a checked exception, and errors must be handled in the implementation. An exception thrown
++by a listener is not considered a read, process, or write failure. It is never subject to
++the skip or retry policies of a fault-tolerant step, and it terminates the step.
++====
++
+ 
+ [tabs]
+ ====
+
