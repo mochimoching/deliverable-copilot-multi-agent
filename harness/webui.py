@@ -16,6 +16,13 @@ POST には起動ごとのランダムトークンを X-WebUI-Token ヘッダで
 （設計 §7）。ハーネスは [sys.executable, harness.py, --items ...] の
 引数リストで子プロセス起動し、シェルを介さない。
 
+次バージョン調整（#32）：別タブページで .md をテキスト／プレビュー切替表示。
+プレビューは同梱の marked（GET /vendor/marked.min.js）で HTML 化し、
+DOMPurify（GET /vendor/dompurify.min.js）でサニタイズしてから表示する。
+```plantuml ブロックは POST /api/plantuml（config の plantuml_jar を設定した
+場合のみ有効。ローカルの PlantUML jar を SANDBOX プロファイルで起動）で
+SVG 化し、img の data URI として表示する。未設定時はコードブロックのまま。
+
 検証用の差し替え口：環境変数 WEBUI_HARNESS_SCRIPT に Python スクリプトの
 パスを指定して起動すると、harness.py の代わりにそのスクリプトを同じ引数で
 起動する（モック検証用。未設定時は通常どおり harness.py）。
@@ -31,6 +38,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -92,6 +100,38 @@ SECRET_ENV_NAMES = ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN")
 # POST に要求するトークン（Web UI の起動ごとに生成。設計 §7）
 RUN_TOKEN = secrets.token_urlsafe(32)
 
+# ---- 同梱ライブラリの配信（許可リスト。URL パス → harness/vendor 内の固定名）
+VENDOR_DIR = os.path.join(HERE, "vendor")
+VENDOR_FILES = {
+    "/vendor/marked.min.js": "marked.min.js",
+    "/vendor/dompurify.min.js": "dompurify.min.js",
+}
+# 内容は版ごとに固定なのでキャッシュさせる（版を上げたらファイル名ごと替える想定）
+VENDOR_CACHE_CONTROL = "public, max-age=86400"
+
+# ---- PlantUML（ローカル jar 方式。config の plantuml_jar 設定時のみ有効）
+PLANTUML_BODY_MAX_BYTES = 64 * 1024     # 図テキスト（JSON 本文）の上限
+PLANTUML_SVG_MAX_BYTES = 5 * 1024 * 1024
+PLANTUML_TIMEOUT_SEC = 30
+PLANTUML_CONCURRENCY = 2                # 同時に起動する JVM の上限
+PLANTUML_SLOTS = threading.BoundedSemaphore(PLANTUML_CONCURRENCY)
+# 外部ファイル・ネットワーク・環境変数に触れる前処理命令は、PlantUML 側の
+# SANDBOX プロファイルに加えて、起動前にも拒否する（多重防御）。
+# 標準ライブラリの !include <C4/C4_Container> 形式（jar 内蔵）だけは許す。
+PLANTUML_FORBIDDEN = [
+    (re.compile(r"^[ \t]*!(?:include\w*|import)\b(?![ \t]*<)", re.I | re.M),
+     "!include / !import（標準ライブラリの <...> 形式以外）"),
+    (re.compile(r"^[ \t]*!theme\b[^\n]*\bfrom\b", re.I | re.M),
+     "!theme ... from"),
+    (re.compile(r"%(?:load_json|getenv|get_all_\w+|file_exists|filename|dirpath"
+                r"|call_user_func|invoke_procedure)\b", re.I),
+     "%load_json / %getenv 等の外部参照関数"),
+]
+# PlantUML に引き継ぐ環境変数（トークン等は渡さない）
+PLANTUML_ENV_KEEP = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
+                     "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "JAVA_HOME",
+                     "LANG", "LC_ALL", "LC_CTYPE")
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -130,6 +170,120 @@ def read_artifact(cfg: dict, number: int, name: str) -> str:
             return f.read()
     except OSError as e:
         raise ArtifactError(500, f"成果物を読めませんでした: {e}")
+
+
+def read_vendor(url_path: str) -> bytes | None:
+    """同梱ライブラリを読む。許可リストにある URL パスのみ（無ければ None）。
+
+    パスは VENDOR_DIR と許可リストの固定名からのみ組み立て、要求パスの
+    文字列をファイルパスに使わない。
+    """
+    fixed = VENDOR_FILES.get(url_path)
+    if fixed is None:
+        return None
+    path = os.path.join(VENDOR_DIR, fixed)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+class PlantUMLError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def plantuml_settings(cfg: dict) -> tuple[str, str] | None:
+    """(java コマンド, jar の絶対パス)。未設定・jar 不在なら None。
+
+    plantuml_jar の相対パスは harness フォルダ基準。java は plantuml_java
+    （既定 "java"。PATH から探す）。
+    """
+    jar = cfg.get("plantuml_jar")
+    if not isinstance(jar, str) or not jar.strip():
+        return None
+    jar = os.path.expanduser(jar.strip())
+    if not os.path.isabs(jar):
+        jar = os.path.join(HERE, jar)
+    jar = os.path.abspath(jar)
+    if not os.path.isfile(jar):
+        return None
+    java = cfg.get("plantuml_java")
+    if not isinstance(java, str) or not java.strip():
+        java = "java"
+    return java.strip(), jar
+
+
+def parse_plantuml_request(body: bytes) -> str:
+    """POST /api/plantuml の本文 {"source": "..."} を検証し、図テキストを返す。"""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise PlantUMLError(400, "本文は JSON で送ってください")
+    if not isinstance(data, dict) or not isinstance(data.get("source"), str):
+        raise PlantUMLError(400, "本文は {\"source\": \"図テキスト\"} の形で送ってください")
+    source = data["source"].replace("\r\n", "\n").replace("\r", "\n")
+    if not source.strip():
+        raise PlantUMLError(400, "図テキストが空です")
+    if "\x00" in source:
+        raise PlantUMLError(400, "図テキストに使えない文字が含まれています")
+    for pattern, label in PLANTUML_FORBIDDEN:
+        if pattern.search(source):
+            raise PlantUMLError(422, f"外部参照を含む図は変換できません（{label}）")
+    starts = re.findall(r"^[ \t]*@start\w*", source, re.M)
+    if len(starts) > 1:
+        raise PlantUMLError(422, "1つのブロックに図は1つまでです")
+    if not starts:
+        source = "@startuml\n" + source.rstrip("\n") + "\n@enduml"
+    return source + "\n"
+
+
+def render_plantuml(cfg: dict, source: str) -> bytes:
+    """ローカルの PlantUML jar で図テキストを SVG にする。
+
+    java -jar <jar> -tsvg -pipe 相当を引数リストで起動し（シェルを介さない）、
+    図テキストは標準入力で渡す。SANDBOX プロファイル（ローカルファイル・
+    ネットワークへのアクセス不可）を指定し、作業フォルダは空の一時フォルダ、
+    環境変数はトークン等を除いた最小限にする。
+    """
+    settings = plantuml_settings(cfg)
+    if settings is None:
+        raise PlantUMLError(501, "PlantUML は未設定です（config.json の plantuml_jar）")
+    java, jar = settings
+    cmd = [java, "-Djava.awt.headless=true",
+           "-DPLANTUML_SECURITY_PROFILE=SANDBOX",
+           "-jar", jar, "-tsvg", "-pipe", "-charset", "UTF-8"]
+    env = {k: os.environ[k] for k in PLANTUML_ENV_KEEP if k in os.environ}
+    env["PLANTUML_SECURITY_PROFILE"] = "SANDBOX"
+    if not PLANTUML_SLOTS.acquire(timeout=PLANTUML_TIMEOUT_SEC):
+        raise PlantUMLError(503, "PlantUML の変換が混み合っています。しばらくして再表示してください")
+    try:
+        with tempfile.TemporaryDirectory(prefix="webui-plantuml-") as work:
+            try:
+                proc = subprocess.run(
+                    cmd, input=source.encode("utf-8"), capture_output=True,
+                    cwd=work, env=env, timeout=PLANTUML_TIMEOUT_SEC, shell=False)
+            except subprocess.TimeoutExpired:
+                raise PlantUMLError(504, f"PlantUML が {PLANTUML_TIMEOUT_SEC} 秒以内に終わりませんでした")
+            except OSError as e:
+                raise PlantUMLError(501, f"java を起動できませんでした（{e}）")
+    finally:
+        PLANTUML_SLOTS.release()
+    out = proc.stdout
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()[-500:]
+        raise PlantUMLError(422, "PlantUML が図を変換できませんでした（終了コード "
+                            f"{proc.returncode}）" + (f": {_redact(detail)}" if detail else ""))
+    if len(out) > PLANTUML_SVG_MAX_BYTES:
+        raise PlantUMLError(502, "PlantUML の出力が大きすぎます")
+    if b"<svg" not in out[:4096]:
+        raise PlantUMLError(502, "PlantUML の出力が SVG ではありません")
+    return out
 
 
 def issue_url_base(cfg: dict) -> str | None:
@@ -677,7 +831,7 @@ WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わり�
 <th>消費 credits</th><th>成果物</th></tr></thead>
 <tbody id="rows"></tbody>
 </table>
-<p class="note">成果物名を押すと、別タブで本文（生テキスト）を表示します。
+<p class="note">成果物名を押すと、別タブで本文を表示します（.md はテキスト／プレビュー切替あり）。
 番号・タイトルのリンクは元の GitHub issue を別タブで開きます。</p>
 <p class="note">注：ターミナルから直接ハーネスを起動した場合の「実行中」は
 この画面では検出できません。実行中のキャンセルは画面からはできません
@@ -1011,6 +1165,37 @@ h1 { font-size: 1.2em; margin: 0 0 0.6em; }
         white-space: pre-wrap; word-break: break-word;
         font-family: monospace; font-size: 0.9em; }
 .error { color: #c62828; }
+.view-switch { margin-right: 1em; }
+.view-switch button[aria-pressed="true"] { font-weight: bold; background: #dfe9f7;
+                                           border-color: #5b84c4; }
+#view-note { margin-left: 0.4em; font-size: 0.9em; color: #666; }
+[hidden] { display: none !important; }
+#preview { margin: 0.8em 0 0; padding: 0.4em 1.2em 1em; border: 1px solid #bbb;
+           line-height: 1.6; word-break: break-word; }
+#preview h1, #preview h2, #preview h3, #preview h4 { margin: 1.1em 0 0.5em;
+           line-height: 1.3; }
+#preview h1 { font-size: 1.5em; border-bottom: 1px solid #ddd; padding-bottom: 0.2em; }
+#preview h2 { font-size: 1.3em; border-bottom: 1px solid #eee; padding-bottom: 0.15em; }
+#preview h3 { font-size: 1.12em; }
+#preview h4, #preview h5, #preview h6 { font-size: 1em; }
+#preview ul, #preview ol { padding-left: 1.8em; }
+#preview li { margin: 0.15em 0; }
+#preview table { border-collapse: collapse; margin: 0.8em 0; display: block;
+                 overflow-x: auto; }
+#preview th, #preview td { border: 1px solid #bbb; padding: 0.3em 0.7em;
+                           vertical-align: top; }
+#preview th { background: #f0f0f0; }
+#preview code { font-family: monospace; font-size: 0.92em; background: #f3f3f3;
+                padding: 0.05em 0.3em; border-radius: 0.2em; }
+#preview pre { background: #f6f6f6; border: 1px solid #ddd; padding: 0.7em;
+               overflow-x: auto; }
+#preview pre code { background: none; padding: 0; }
+#preview blockquote { margin: 0.6em 0; padding: 0.1em 1em; color: #555;
+                      border-left: 4px solid #ccc; }
+#preview img { max-width: 100%; }
+#preview hr { border: 0; border-top: 1px solid #ccc; }
+#preview .diagram { margin: 0.8em 0; overflow-x: auto; }
+#preview .diagram-note { font-size: 0.85em; color: #b26a00; margin: 0.2em 0 0.8em; }
 </style>
 </head>
 <body>
@@ -1020,17 +1205,31 @@ __CONTENT__
 </html>
 """
 
+# md ファイルのときだけ入れる部品（切替 UI と同梱ライブラリの読み込み）
+ARTIFACT_VIEW_SWITCH = """<span class="view-switch" role="group" aria-label="表示切替">
+<button id="view-text" type="button" aria-pressed="true">テキスト</button>
+<button id="view-preview" type="button" aria-pressed="false">プレビュー</button>
+<span id="view-note"></span>
+</span>
+"""
+ARTIFACT_VENDOR_SCRIPTS = """<script nonce="__NONCE__" src="/vendor/marked.min.js"></script>
+<script nonce="__NONCE__" src="/vendor/dompurify.min.js"></script>
+"""
+
 ARTIFACT_PAGE_CONTENT = """<div class="toolbar">
-<button id="copy-btn" type="button">本文をコピー</button>
+__VIEW_SWITCH__<button id="copy-btn" type="button">本文をコピー</button>
 <button id="select-btn" type="button">本文を全選択</button>
 <span id="copy-status" role="status" aria-live="polite"></span>
 </div>
 <pre id="body">
 __BODY__</pre>
-<script nonce="__NONCE__">
+<div id="preview" hidden></div>
+__VENDOR_SCRIPTS__<script nonce="__NONCE__">
 "use strict";
 (function () {
+  const PAGE = __PAGE_CONFIG__;
   const pre = document.getElementById("body");
+  const preview = document.getElementById("preview");
   const status = document.getElementById("copy-status");
   let timer = null;
   function show(msg, cls) {
@@ -1048,8 +1247,143 @@ __BODY__</pre>
     sel.removeAllRanges();
     sel.addRange(range);
   }
+  // ---- テキスト／プレビュー切替（md のみ。切替 UI が無いページでは何もしない）
+  const btnText = document.getElementById("view-text");
+  const btnPreview = document.getElementById("view-preview");
+  const viewNote = document.getElementById("view-note");
+  const VIEW_KEY = "webui.artifactView";
+  let rendered = false;
+  // DOMPurify の設定：HTML プロファイルのみ（SVG・MathML は不可）。
+  // script・イベント属性・javascript: URL は DOMPurify が既定で除去する。
+  // 加えて、見た目や送信に関わる要素・属性も落とす。
+  const PURIFY_CONFIG = {
+    USE_PROFILES: {html: true},
+    FORBID_TAGS: ["style", "form", "button", "textarea", "select", "option",
+                  "iframe", "object", "embed", "link", "meta", "base"],
+    FORBID_ATTR: ["style", "srcset", "formaction"]
+  };
+  function libsReady() {
+    return !!(window.marked && typeof window.marked.parse === "function" &&
+              window.DOMPurify && typeof window.DOMPurify.sanitize === "function" &&
+              window.DOMPurify.isSupported);
+  }
+  function addNote(after, msg) {
+    const p = document.createElement("p");
+    p.className = "diagram-note";
+    p.textContent = msg;
+    after.after(p);
+  }
+  function toDataUrl(blob) {
+    return new Promise(function (resolve, reject) {
+      const r = new FileReader();
+      r.onload = function () { resolve(r.result); };
+      r.onerror = function () { reject(r.error); };
+      r.readAsDataURL(blob);
+    });
+  }
+  // ```plantuml ブロックを順に SVG 化する。失敗・未設定時はコードブロックのまま
+  async function renderDiagrams() {
+    const codes = Array.from(preview.querySelectorAll("pre > code.language-plantuml"));
+    let available = PAGE.plantuml;
+    for (const code of codes) {
+      const block = code.parentElement;
+      if (!available) {
+        addNote(block, "PlantUML が未設定のため、図のテキストのまま表示しています");
+        continue;
+      }
+      try {
+        const res = await fetch("/api/plantuml", {
+          method: "POST",
+          headers: {"Content-Type": "application/json", "X-WebUI-Token": PAGE.token},
+          body: JSON.stringify({source: code.textContent})
+        });
+        if (res.status === 404 || res.status === 501) {
+          available = false;
+          addNote(block, "PlantUML が使えないため、図のテキストのまま表示しています");
+          continue;
+        }
+        if (!res.ok) {
+          let msg = "";
+          try { msg = (await res.json()).error || ""; } catch (e) {}
+          addNote(block, "図に変換できませんでした（HTTP " + res.status + "）" +
+                  (msg ? "：" + msg : ""));
+          continue;
+        }
+        const svg = await res.blob();
+        // img の data URI で表示する（SVG 内のスクリプトは実行されない）
+        const url = await toDataUrl(new Blob([svg], {type: "image/svg+xml"}));
+        const fig = document.createElement("div");
+        fig.className = "diagram";
+        const img = document.createElement("img");
+        img.alt = "PlantUML 図";
+        img.src = url;
+        fig.appendChild(img);
+        const src = document.createElement("details");
+        const sum = document.createElement("summary");
+        sum.textContent = "図のテキスト";
+        src.appendChild(sum);
+        block.replaceWith(fig);
+        src.appendChild(block);
+        fig.appendChild(src);
+      } catch (e) {
+        addNote(block, "図に変換できませんでした（" + e + "）");
+      }
+    }
+  }
+  function renderPreview() {
+    const html = window.marked.parse(pre.textContent, {gfm: true, async: false});
+    preview.innerHTML = window.DOMPurify.sanitize(html, PURIFY_CONFIG);
+    renderDiagrams();
+  }
+  function setView(view, remember) {
+    if (!btnText || !btnPreview) return;
+    const toPreview = view === "preview";
+    if (toPreview && !rendered) {
+      if (!libsReady()) {
+        viewNote.textContent = "プレビュー用ライブラリを読み込めなかったため、テキストで表示しています";
+        btnPreview.disabled = true;
+        return;
+      }
+      try {
+        renderPreview();
+        rendered = true;
+      } catch (e) {
+        viewNote.textContent = "プレビューを表示できませんでした（" + e + "）";
+        return;
+      }
+    }
+    pre.hidden = toPreview;
+    preview.hidden = !toPreview;
+    btnText.setAttribute("aria-pressed", String(!toPreview));
+    btnPreview.setAttribute("aria-pressed", String(toPreview));
+    if (remember) {
+      try { localStorage.setItem(VIEW_KEY, view); } catch (e) {}
+    }
+  }
+  if (btnText && btnPreview) {
+    if (libsReady()) {
+      window.DOMPurify.addHook("afterSanitizeAttributes", function (node) {
+        // リンクは別タブで開き、遷移元を渡さない
+        if (node.tagName === "A" && node.hasAttribute("href")) {
+          node.setAttribute("target", "_blank");
+          node.setAttribute("rel", "noopener noreferrer");
+        }
+      });
+    }
+    btnText.addEventListener("click", function () { setView("text", true); });
+    btnPreview.addEventListener("click", function () { setView("preview", true); });
+    let saved = null;
+    try { saved = localStorage.getItem(VIEW_KEY); } catch (e) {}
+    // 既定はプレビュー（前回テキストを選んでいればテキスト）
+    setView(saved === "text" ? "text" : "preview", false);
+  }
+  // 選択・execCommand によるコピーは表示中の生テキストに対して行う
+  function showText() {
+    if (pre.hidden) setView("text", false);
+  }
   // クリップボード API が使えない環境向け：選択してから execCommand で試す
   function fallbackCopy() {
+    showText();
     selectBody();
     let ok = false;
     try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
@@ -1067,6 +1401,7 @@ __BODY__</pre>
     }
   });
   document.getElementById("select-btn").addEventListener("click", function () {
+    showText();
     selectBody();
     show("本文を選択しました。Ctrl+C（Mac は ⌘+C）でコピーできます", "");
   });
@@ -1075,16 +1410,33 @@ __BODY__</pre>
 
 
 def render_artifact_page(number: int | None, name: str | None,
-                         text: str | None, error: str | None) -> tuple[str, str]:
-    """別タブ表示ページの HTML と、その CSP 用 nonce を返す。"""
+                         text: str | None, error: str | None,
+                         plantuml_enabled: bool = False) -> tuple[str, str]:
+    """別タブ表示ページの HTML と、その CSP 用 nonce を返す。
+
+    .md のときだけ、テキスト／プレビュー切替と同梱ライブラリの読み込みを
+    入れる（review.json 等はテキスト表示のみ）。
+    """
     nonce = secrets.token_urlsafe(16)
     if number is not None and name is not None:
         label = f"#{number} {name}"
     else:
         label = "成果物"
     if error is None:
+        is_md = bool(name and name.endswith(".md"))
+        page_config = {"markdown": is_md,
+                       "plantuml": bool(is_md and plantuml_enabled),
+                       "token": RUN_TOKEN if is_md else ""}
+        # JSON を <script> に埋め込むので、</script> 等で抜けられないよう < > & を逃がす
+        page_json = (json.dumps(page_config, ensure_ascii=True)
+                     .replace("<", "\\u003c").replace(">", "\\u003e")
+                     .replace("&", "\\u0026"))
         content = (ARTIFACT_PAGE_CONTENT
+                   .replace("__VIEW_SWITCH__", ARTIFACT_VIEW_SWITCH if is_md else "")
+                   .replace("__VENDOR_SCRIPTS__",
+                            ARTIFACT_VENDOR_SCRIPTS if is_md else "")
                    .replace("__NONCE__", nonce)
+                   .replace("__PAGE_CONFIG__", page_json)
                    .replace("__BODY__", html.escape(text or "", quote=False)))
     else:
         content = f'<p class="error">{html.escape(error)}</p>'
@@ -1166,20 +1518,48 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/artifact":
             self._get_artifact_page(parsed.query)
             return
+        if parsed.path.startswith("/vendor/"):
+            self._get_vendor(parsed.path)
+            return
         self._send_json(404, {"error": "not found"})
+
+    def _get_vendor(self, url_path: str) -> None:
+        """同梱ライブラリ（許可リストの2ファイルのみ）を配信する。"""
+        data = read_vendor(url_path)
+        if data is None:
+            self._send_json(404, {"error": "not found"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/javascript; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", VENDOR_CACHE_CONTROL)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _send_artifact_page(self, code: int, number: int | None,
                             name: str | None, text: str | None = None,
                             error: str | None = None) -> None:
-        page, nonce = render_artifact_page(number, name, text, error)
+        plantuml_enabled = False
+        if error is None:
+            try:
+                plantuml_enabled = plantuml_settings(H.load_config()) is not None
+            except Exception:
+                plantuml_enabled = False
+        page, nonce = render_artifact_page(number, name, text, error,
+                                           plantuml_enabled)
         body = page.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("X-Content-Type-Options", "nosniff")
-        # nonce 付きのスクリプト・スタイル以外は実行・適用させない
+        # nonce 付きのスクリプト・スタイル以外は実行・適用させない。同梱
+        # ライブラリ（/vendor/*.js）も nonce 付きの <script src> で読む。
+        # 通信は同一オリジン（PlantUML API）のみ、画像は data URI（PlantUML の
+        # SVG）のみ許可し、外部リソースは一切読まない。
         self.send_header("Content-Security-Policy",
                          f"default-src 'none'; script-src 'nonce-{nonce}'; "
-                         f"style-src 'nonce-{nonce}'; base-uri 'none'; "
+                         f"style-src 'nonce-{nonce}'; img-src data:; "
+                         "connect-src 'self'; base-uri 'none'; "
                          "form-action 'none'; frame-ancestors 'none'")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
@@ -1246,7 +1626,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_allowed():
             self._send_json(403, {"error": "Host ヘッダが許可されていません"})
             return
-        if urlparse(self.path).path != "/api/run":
+        path = urlparse(self.path).path
+        if path not in ("/api/run", "/api/plantuml"):
             self._send_json(404, {"error": "not found"})
             return
         token = self.headers.get("X-WebUI-Token") or ""
@@ -1262,10 +1643,14 @@ class Handler(BaseHTTPRequestHandler):
         if length < 0:
             self._send_json(400, {"error": "Content-Length が不正です"})
             return
-        if length > RUN_BODY_MAX_BYTES:
+        max_bytes = PLANTUML_BODY_MAX_BYTES if path == "/api/plantuml" else RUN_BODY_MAX_BYTES
+        if length > max_bytes:
             self._send_json(413, {"error": "本文が大きすぎます"})
             return
         body = self.rfile.read(length) if length else b""
+        if path == "/api/plantuml":
+            self._post_plantuml(body)
+            return
         try:
             result = RUNS.start(H.load_config(), body)
         except RunError as e:
@@ -1275,6 +1660,30 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": f"実行の開始に失敗しました: {e}"})
             return
         self._send_json(202, result)
+
+    def _post_plantuml(self, body: bytes) -> None:
+        """図テキストを SVG にして返す（plantuml_jar 未設定・不在時は 501）。"""
+        try:
+            cfg = H.load_config()
+            if plantuml_settings(cfg) is None:
+                raise PlantUMLError(501, "PlantUML は未設定です（config.json の plantuml_jar）")
+            svg = render_plantuml(cfg, parse_plantuml_request(body))
+        except PlantUMLError as e:
+            self._send_json(e.code, {"error": e.message})
+            return
+        except Exception as e:
+            self._send_json(500, {"error": f"PlantUML の変換に失敗しました: {e}"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        # 直接開かれても SVG 内のスクリプトを実行させない
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(svg)))
+        self.end_headers()
+        self.wfile.write(svg)
 
     def _method_not_allowed(self) -> None:
         if not self._host_allowed():
