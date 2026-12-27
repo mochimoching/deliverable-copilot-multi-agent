@@ -1,10 +1,12 @@
-"""要約状況確認 Web UI（ステップ1：読み取り専用の一覧）。
+"""要約状況確認 Web UI（ステップ2：一覧＋成果物閲覧）。
 
 設計は docs/webui-design.md に従う。Python 標準ライブラリのみで、
 127.0.0.1 にバインドするローカル専用サーバ。状態の正本は従来どおり
 state.json と成果物フォルダに置き、Web UI 専用の DB は持たない。
 
-ステップ1の範囲は GET /（一覧画面）と GET /api/issues のみ。
+ステップ1：GET /（一覧画面）と GET /api/issues。
+ステップ2：GET /api/issues/<番号>/artifact?name=<ファイル名>（設計 §5）と
+一覧画面の成果物表示ペイン（生テキスト表示。設計 §10）。
 実行指示（POST /api/run）はステップ3で、起動時ランダムトークンを
 X-WebUI-Token ヘッダで要求する方式を予定している（設計 §7）。
 """
@@ -13,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -36,6 +39,44 @@ STAGE_LABELS = {
 }
 STATUS_LABELS = {"done": "完了", "failed": "失敗", "pending": "未要約"}
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+# 番号は ASCII 数字のみ（str.isdigit は全角・他言語の数字も通すため使わない）
+ARTIFACT_PATH_RE = re.compile(r"/api/issues/([0-9]{1,9})/artifact", re.ASCII)
+ARTIFACT_MAX_BYTES = 5 * 1024 * 1024
+
+
+class ArtifactError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def read_artifact(cfg: dict, number: int, name: str) -> str:
+    """成果物を読む（設計 §5・§7：許可リスト方式）。
+
+    パスは RUNS_DIR／番号（int を文字列化したもの）／許可リストの固定名
+    からのみ組み立て、利用者の入力文字列をパスに直接使わない。
+    """
+    if name not in ARTIFACT_NAMES:
+        raise ArtifactError(400, "name は "
+                            + " / ".join(ARTIFACT_NAMES) + " のいずれかです")
+    fixed_name = ARTIFACT_NAMES[ARTIFACT_NAMES.index(name)]
+    runs_dir = os.path.realpath(H.default_runs_dir(cfg))
+    path = os.path.join(runs_dir, str(number), fixed_name)
+    # 念のため、シンボリックリンク等で RUNS_DIR の外へ出ていないことも確かめる
+    real = os.path.realpath(path)
+    if os.path.dirname(os.path.dirname(real)) != runs_dir:
+        raise ArtifactError(404, "成果物がありません")
+    if not os.path.isfile(real):
+        raise ArtifactError(404, "成果物がありません")
+    try:
+        if os.path.getsize(real) > ARTIFACT_MAX_BYTES:
+            raise ArtifactError(413, "成果物が大きすぎるため表示できません")
+        # newline="" で改行を変換せず、ファイルの内容をそのまま返す
+        with open(real, encoding="utf-8", errors="replace", newline="") as f:
+            return f.read()
+    except OSError as e:
+        raise ArtifactError(500, f"成果物を読めませんでした: {e}")
 
 
 def _read_title(candidates: list[str]) -> str | None:
@@ -196,6 +237,17 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
 .warning { background: #fff3cd; border: 1px solid #e0c36a; padding: 0.6em 1em;
            margin-top: 1em; }
 .note { color: #666; font-size: 0.85em; margin-top: 1em; }
+.artifacts button { margin: 0 0.3em 0.2em 0; padding: 0.1em 0.5em;
+                    font-size: 0.85em; cursor: pointer; }
+.artifacts button.active { font-weight: bold; }
+#viewer { margin-top: 1.5em; border: 1px solid #bbb; }
+#viewer[hidden] { display: none; }
+#viewer-head { background: #f3f3f3; padding: 0.4em 0.8em;
+               display: flex; justify-content: space-between; align-items: center; }
+#viewer-body { margin: 0; padding: 0.8em; max-height: 70vh; overflow: auto;
+               white-space: pre-wrap; word-break: break-word;
+               font-family: monospace; font-size: 0.9em; }
+#viewer-body.error { color: #c62828; }
 </style>
 </head>
 <body>
@@ -214,9 +266,14 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
 <div id="warnings"></div>
 <table>
 <thead><tr><th>番号</th><th>タイトル</th><th>状態</th><th>verdict</th>
-<th>消費 credits</th></tr></thead>
+<th>消費 credits</th><th>成果物</th></tr></thead>
 <tbody id="rows"></tbody>
 </table>
+<section id="viewer" hidden>
+<div id="viewer-head"><strong id="viewer-title"></strong>
+<button id="viewer-close">閉じる</button></div>
+<pre id="viewer-body"></pre>
+</section>
 <p class="note">注：ターミナルから直接ハーネスを起動した場合の「実行中」は
 この画面では検出できません。</p>
 <script>
@@ -248,9 +305,71 @@ function render() {
         esc(issue.status_label) + "</span>" + sub + "</td>" +
       "<td>" + esc(issue.verdict || "") + "</td>" +
       "<td>" + (issue.credits == null ? "" : issue.credits.toFixed(2)) + "</td>";
+    const td = document.createElement("td");
+    td.className = "artifacts";
+    const arts = issue.artifacts || {};
+    for (const name of ARTIFACT_ORDER) {
+      if (!arts[name]) continue;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = name;
+      b.dataset.number = String(issue.number);
+      b.dataset.name = name;
+      if (viewing && viewing.number === issue.number && viewing.name === name)
+        b.classList.add("active");
+      td.appendChild(b);
+    }
+    tr.appendChild(td);
     rows.appendChild(tr);
   }
 }
+const ARTIFACT_ORDER = ["final.md", "translated.md", "review.json",
+                        "plan.md", "draft.md"];
+let viewing = null;
+let viewSeq = 0;
+async function showArtifact(number, name) {
+  const seq = ++viewSeq;
+  viewing = {number: number, name: name};
+  render();
+  const viewer = document.getElementById("viewer");
+  const body = document.getElementById("viewer-body");
+  document.getElementById("viewer-title").textContent = "#" + number + " " + name;
+  body.className = "";
+  body.textContent = "読み込み中…";
+  viewer.hidden = false;
+  let text, ok = false;
+  try {
+    const res = await fetch("/api/issues/" + encodeURIComponent(number) +
+                            "/artifact?name=" + encodeURIComponent(name));
+    if (res.ok) {
+      text = await res.text();
+      ok = true;
+    } else {
+      let msg = "HTTP " + res.status;
+      try { msg += ": " + ((await res.json()).error || ""); } catch (e) {}
+      text = "取得できませんでした（" + msg + "）";
+    }
+  } catch (e) {
+    text = "取得できませんでした（" + e + "）";
+  }
+  if (seq !== viewSeq) return;  // 後から押した別の成果物を優先する
+  body.className = ok ? "" : "error";
+  // 生テキスト表示（設計 §10）。textContent 代入なので HTML として解釈されない
+  body.textContent = text;
+  viewer.scrollIntoView({block: "nearest"});
+}
+document.getElementById("rows").addEventListener("click", function (e) {
+  const b = e.target.closest("button[data-name]");
+  if (!b) return;
+  showArtifact(Number(b.dataset.number), b.dataset.name);
+});
+document.getElementById("viewer-close").addEventListener("click", function () {
+  viewSeq++;
+  viewing = null;
+  document.getElementById("viewer").hidden = true;
+  document.getElementById("viewer-body").textContent = "";
+  render();
+});
 async function load() {
   const res = await fetch("/api/issues");
   const data = await res.json();
@@ -340,14 +459,41 @@ class Handler(BaseHTTPRequestHandler):
                                      if i["status"] == status_filter]
             self._send_json(200, payload)
             return
+        m = ARTIFACT_PATH_RE.fullmatch(parsed.path)
+        if m:
+            self._get_artifact(int(m.group(1)), parsed.query)
+            return
         self._send_json(404, {"error": "not found"})
+
+    def _get_artifact(self, number: int, query: str) -> None:
+        names = parse_qs(query, keep_blank_values=True).get("name") or []
+        if len(names) != 1:
+            self._send_json(400, {"error": "name を1つ指定してください"})
+            return
+        try:
+            text = read_artifact(H.load_config(), number, names[0])
+        except ArtifactError as e:
+            self._send_json(e.code, {"error": e.message})
+            return
+        except Exception as e:
+            self._send_json(500, {"error": f"成果物の取得に失敗しました: {e}"})
+            return
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        # ブラウザに HTML 等として解釈させない
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _method_not_allowed(self) -> None:
         if not self._host_allowed():
             self._send_json(403, {"error": "Host ヘッダが許可されていません"})
             return
         self._send_json(405, {
-            "error": "ステップ1は読み取り専用です（実行指示はステップ3）"})
+            "error": "現在は読み取り専用です（実行指示はステップ3）"})
 
     do_POST = _method_not_allowed
     do_PUT = _method_not_allowed
