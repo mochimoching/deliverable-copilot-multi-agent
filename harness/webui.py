@@ -323,6 +323,22 @@ def _read_title(candidates: list[str]) -> str | None:
     return None
 
 
+TITLE_JA_MAX_BYTES = 64 * 1024   # 先頭 H1 を探すのに読む translated.md の上限
+
+
+def _read_title_ja(workdir: str) -> str | None:
+    """成果物フォルダの translated.md の先頭 H1（AI明示行は飛ばす）。無ければ None。"""
+    path = os.path.join(workdir, "translated.md")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(TITLE_JA_MAX_BYTES)
+    except OSError:
+        return None
+    return H.V.leading_h1(head)
+
+
 def _failure_reason(rec: dict) -> str | None:
     failure = rec.get("failure")
     if isinstance(failure, str) and failure:
@@ -412,6 +428,7 @@ def collect_payload(cfg: dict) -> dict:
         issues.append({
             "number": num,
             "title": title,
+            "title_ja": _read_title_ja(workdir),
             "url": f"{url_base}{num}" if url_base else None,
             "status": status,
             "status_label": STATUS_LABELS[status],
@@ -769,6 +786,7 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
                background: #f5f5f5; color: #222; text-decoration: none; }
 .artifacts a:hover { background: #e8e8e8; }
 a.issue-link { color: #0b57d0; }
+.title-ja { color: #666; font-size: 0.85em; margin-top: 0.15em; }
 .badge.running { background: #1565c0; animation: blink 1.2s ease-in-out infinite; }
 @keyframes blink { 50% { opacity: 0.45; } }
 .selection { margin-top: 0.8em; }
@@ -903,13 +921,18 @@ function render() {
     const url = issueUrl(issue);
     const numHtml = "#" + issue.number;
     const titleHtml = esc(issue.title || "");
+    // 日本語タイトル（translated.md の先頭 H1）は原文の下に小さく併記する。
+    // リンクは原文タイトル側だけ（リンク先は英語の元 issue のため）
+    const titleJaHtml = issue.title_ja
+      ? '<div class="title-ja" lang="ja">' + esc(issue.title_ja) + "</div>" : "";
     tr.innerHTML =
       '<td><input type="checkbox" class="pick" data-number="' + issue.number +
         '"' + (can ? "" : " disabled") +
         (can && selected.has(issue.number) ? " checked" : "") +
         ' aria-label="#' + issue.number + ' を選択"></td>' +
       "<td>" + (url ? linkTo(url, numHtml) : numHtml) + "</td>" +
-      "<td>" + (url && titleHtml ? linkTo(url, titleHtml) : titleHtml) + "</td>" +
+      "<td>" + (url && titleHtml ? linkTo(url, titleHtml) : titleHtml) +
+        titleJaHtml + "</td>" +
       '<td><span class="badge ' + issue.status + '">' +
         esc(issue.status_label) + "</span>" + sub + "</td>" +
       "<td>" + esc(issue.verdict || "") + "</td>" +
