@@ -5,9 +5,13 @@
 未設定の場合のみ Muse 環境専用のフォールバック（custom.github
 コネクタ経由）を使う。詳細は github_client.py の冒頭を参照。
 
-保存先はハーネス自前の inputs/ 配下で、レイアウトは従来の input_base と
-同一（<repo>/<milestone>/<state>/current/markdown/{issues,issues_diff}）
-にそろえ、input_base の意味を変えずに差し替えられるようにする。
+保存先はハーネス自前の inputs/ 配下で、
+<owner>/<repo>/<milestone>/<state>/current/markdown/{issues,issues_diff}。
+markdown 以下のレイアウトは従来の input_base と同一にそろえ、input_base の
+意味を変えずに差し替えられるようにする。owner を含めるのは、複数対象
+（#49。config の targets）で同名 repo の別 owner と衝突させないため
+（旧レイアウト inputs/<repo>/... の取得済み入力は引き継がず、再取得する）。
+cfg は対象ごとの実効 config（targets.resolve_target が組み立てたもの）を渡す。
 出力形式（issue_markdown）は従来実装とバイト単位で互換に保つ。
 """
 from __future__ import annotations
@@ -43,10 +47,13 @@ def issue_markdown(issue):
 
 
 def inputs_markdown_dir(cfg: dict) -> str:
-    """取得結果の保存先（markdown ルート）。input_base と同じ相対構造。"""
+    """取得結果の保存先（markdown ルート）。
+
+    inputs/<owner>/<repo>/<milestone>/<state>/current/markdown（#49 で owner を追加）。
+    """
     f = cfg["fetch"]
     milestone = f.get("milestone") or "all"
-    return os.path.join(HERE, "inputs", f["repo"], milestone,
+    return os.path.join(HERE, "inputs", f["owner"], f["repo"], milestone,
                         f["state"], "current", "markdown")
 
 
