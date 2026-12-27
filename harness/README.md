@@ -45,7 +45,7 @@
 ## 使い方
 
 コマンド例は Linux（`python3`）で書いています。Windows では `python3` を
-`python` に読み替えてください（PowerShell で実行。Windows 手順は未検証で、
+`python` に読み替えてください（PowerShell で実行。Windows 手順は 2026-12-27 に完走確認済みで、
 詳細と環境変数の設定方法は `../docs/setup-guide.md` を参照）。
 
 ```bash
