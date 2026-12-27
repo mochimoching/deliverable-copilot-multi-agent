@@ -7,6 +7,10 @@ state.json と成果物フォルダに置き、Web UI 専用の DB は持たな�
 ステップ1：GET /（一覧画面）と GET /api/issues。
 ステップ2：GET /api/issues/<番号>/artifact?name=<ファイル名>（設計 §5）と
 一覧画面の成果物表示ペイン（生テキスト表示。設計 §10）。
+次バージョン調整：一覧の番号・タイトルから元の GitHub issue へリンク
+（config の fetch.owner／repo から組み立て。無ければリンク無し）。成果物は
+同一画面のペインではなく別タブの GET /artifact?num=<番号>&name=<ファイル名>
+で表示する（本文・コピーボタン・全選択ボタン。判定は artifact API と共通）。
 ステップ3：POST /api/run と GET /api/run/status（設計 §5・§6）。
 POST には起動ごとのランダムトークンを X-WebUI-Token ヘッダで要求する
 （設計 §7）。ハーネスは [sys.executable, harness.py, --items ...] の
@@ -20,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import html
 import json
 import os
 import re
@@ -55,6 +60,10 @@ ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 # 番号は ASCII 数字のみ（str.isdigit は全角・他言語の数字も通すため使わない）
 ARTIFACT_PATH_RE = re.compile(r"/api/issues/([0-9]{1,9})/artifact", re.ASCII)
 ARTIFACT_MAX_BYTES = 5 * 1024 * 1024
+# 別タブ表示ページ GET /artifact?num=<番号>&name=<ファイル名> の番号
+ARTIFACT_NUM_RE = re.compile(r"[0-9]{1,9}", re.ASCII)
+# GitHub の owner／repo として使える文字（これ以外を含む設定ではリンクを張らない）
+GITHUB_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}", re.ASCII)
 
 # ---- 実行制御（設計 §5・§6）
 HARNESS_SCRIPT = os.path.join(HERE, "harness.py")
@@ -121,6 +130,25 @@ def read_artifact(cfg: dict, number: int, name: str) -> str:
             return f.read()
     except OSError as e:
         raise ArtifactError(500, f"成果物を読めませんでした: {e}")
+
+
+def issue_url_base(cfg: dict) -> str | None:
+    """元 issue へのリンクの基底 URL（https://github.com/<owner>/<repo>/issues/）。
+
+    config の fetch.owner／fetch.repo が無い、または GitHub の名前として
+    不正な文字を含む場合は None（リンク無しの通常表示にする）。
+    """
+    fetch = cfg.get("fetch") or {}
+    if not isinstance(fetch, dict):
+        return None
+    owner, repo = fetch.get("owner"), fetch.get("repo")
+    if not (isinstance(owner, str) and isinstance(repo, str)):
+        return None
+    if not (GITHUB_NAME_RE.fullmatch(owner) and GITHUB_NAME_RE.fullmatch(repo)):
+        return None
+    if owner in (".", "..") or repo in (".", ".."):
+        return None
+    return f"https://github.com/{owner}/{repo}/issues/"
 
 
 def _read_title(candidates: list[str]) -> str | None:
@@ -209,6 +237,7 @@ def collect_payload(cfg: dict) -> dict:
         except OSError as e:
             warnings.append(f"run-log.jsonl を読めませんでした: {e}")
 
+    url_base = issue_url_base(cfg)
     issues = []
     for num in numbers:
         rec = state_items.get(str(num)) or {}
@@ -229,6 +258,7 @@ def collect_payload(cfg: dict) -> dict:
         issues.append({
             "number": num,
             "title": title,
+            "url": f"{url_base}{num}" if url_base else None,
             "status": status,
             "status_label": STATUS_LABELS[status],
             "raw_status": raw_status,
@@ -580,17 +610,11 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
 .warning { background: #fff3cd; border: 1px solid #e0c36a; padding: 0.6em 1em;
            margin-top: 1em; }
 .note { color: #666; font-size: 0.85em; margin-top: 1em; }
-.artifacts button { margin: 0 0.3em 0.2em 0; padding: 0.1em 0.5em;
-                    font-size: 0.85em; cursor: pointer; }
-.artifacts button.active { font-weight: bold; }
-#viewer { margin-top: 1.5em; border: 1px solid #bbb; }
-#viewer[hidden] { display: none; }
-#viewer-head { background: #f3f3f3; padding: 0.4em 0.8em;
-               display: flex; justify-content: space-between; align-items: center; }
-#viewer-body { margin: 0; padding: 0.8em; max-height: 70vh; overflow: auto;
-               white-space: pre-wrap; word-break: break-word;
-               font-family: monospace; font-size: 0.9em; }
-#viewer-body.error { color: #c62828; }
+.artifacts a { display: inline-block; margin: 0 0.3em 0.2em 0; padding: 0.1em 0.5em;
+               font-size: 0.85em; border: 1px solid #999; border-radius: 0.2em;
+               background: #f5f5f5; color: #222; text-decoration: none; }
+.artifacts a:hover { background: #e8e8e8; }
+a.issue-link { color: #0b57d0; }
 .badge.running { background: #1565c0; animation: blink 1.2s ease-in-out infinite; }
 @keyframes blink { 50% { opacity: 0.45; } }
 .selection { margin-top: 0.8em; }
@@ -653,11 +677,8 @@ WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わり�
 <th>消費 credits</th><th>成果物</th></tr></thead>
 <tbody id="rows"></tbody>
 </table>
-<section id="viewer" hidden>
-<div id="viewer-head"><strong id="viewer-title"></strong>
-<button id="viewer-close">閉じる</button></div>
-<pre id="viewer-body"></pre>
-</section>
+<p class="note">成果物名を押すと、別タブで本文（生テキスト）を表示します。
+番号・タイトルのリンクは元の GitHub issue を別タブで開きます。</p>
 <p class="note">注：ターミナルから直接ハーネスを起動した場合の「実行中」は
 この画面では検出できません。実行中のキャンセルは画面からはできません
 （止める場合は Web UI を起動したターミナル側でプロセスを止めてください）。</p>
@@ -725,13 +746,16 @@ function render() {
     if (issue.failure_reason)
       sub += '<div class="sub">' + esc(issue.failure_reason) + "</div>";
     const can = selectable(issue);
+    const url = issueUrl(issue);
+    const numHtml = "#" + issue.number;
+    const titleHtml = esc(issue.title || "");
     tr.innerHTML =
       '<td><input type="checkbox" class="pick" data-number="' + issue.number +
         '"' + (can ? "" : " disabled") +
         (can && selected.has(issue.number) ? " checked" : "") +
         ' aria-label="#' + issue.number + ' を選択"></td>' +
-      "<td>#" + issue.number + "</td>" +
-      "<td>" + esc(issue.title || "") + "</td>" +
+      "<td>" + (url ? linkTo(url, numHtml) : numHtml) + "</td>" +
+      "<td>" + (url && titleHtml ? linkTo(url, titleHtml) : titleHtml) + "</td>" +
       '<td><span class="badge ' + issue.status + '">' +
         esc(issue.status_label) + "</span>" + sub + "</td>" +
       "<td>" + esc(issue.verdict || "") + "</td>" +
@@ -741,14 +765,14 @@ function render() {
     const arts = issue.artifacts || {};
     for (const name of ARTIFACT_ORDER) {
       if (!arts[name]) continue;
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = name;
-      b.dataset.number = String(issue.number);
-      b.dataset.name = name;
-      if (viewing && viewing.number === issue.number && viewing.name === name)
-        b.classList.add("active");
-      td.appendChild(b);
+      // 別タブの表示ページ（GET /artifact?num=&name=）を開く
+      const a = document.createElement("a");
+      a.href = "/artifact?num=" + encodeURIComponent(issue.number) +
+               "&name=" + encodeURIComponent(name);
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = name;
+      td.appendChild(a);
     }
     tr.appendChild(td);
     rows.appendChild(tr);
@@ -756,51 +780,16 @@ function render() {
 }
 const ARTIFACT_ORDER = ["final.md", "translated.md", "review.json",
                         "plan.md", "draft.md"];
-let viewing = null;
-let viewSeq = 0;
-async function showArtifact(number, name) {
-  const seq = ++viewSeq;
-  viewing = {number: number, name: name};
-  render();
-  const viewer = document.getElementById("viewer");
-  const body = document.getElementById("viewer-body");
-  document.getElementById("viewer-title").textContent = "#" + number + " " + name;
-  body.className = "";
-  body.textContent = "読み込み中…";
-  viewer.hidden = false;
-  let text, ok = false;
-  try {
-    const res = await fetch("/api/issues/" + encodeURIComponent(number) +
-                            "/artifact?name=" + encodeURIComponent(name));
-    if (res.ok) {
-      text = await res.text();
-      ok = true;
-    } else {
-      let msg = "HTTP " + res.status;
-      try { msg += ": " + ((await res.json()).error || ""); } catch (e) {}
-      text = "取得できませんでした（" + msg + "）";
-    }
-  } catch (e) {
-    text = "取得できませんでした（" + e + "）";
-  }
-  if (seq !== viewSeq) return;  // 後から押した別の成果物を優先する
-  body.className = ok ? "" : "error";
-  // 生テキスト表示（設計 §10）。textContent 代入なので HTML として解釈されない
-  body.textContent = text;
-  viewer.scrollIntoView({block: "nearest"});
+// 元 issue の URL。サーバが組み立てたものを、念のため形を確かめてから使う
+const ISSUE_URL_RE = /^https:\\/\\/github\\.com\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+\\/issues\\/[0-9]+$/;
+function issueUrl(issue) {
+  return (typeof issue.url === "string" && ISSUE_URL_RE.test(issue.url)) ? issue.url : null;
 }
-document.getElementById("rows").addEventListener("click", function (e) {
-  const b = e.target.closest("button[data-name]");
-  if (!b) return;
-  showArtifact(Number(b.dataset.number), b.dataset.name);
-});
-document.getElementById("viewer-close").addEventListener("click", function () {
-  viewSeq++;
-  viewing = null;
-  document.getElementById("viewer").hidden = true;
-  document.getElementById("viewer-body").textContent = "";
-  render();
-});
+// innerHtml はエスケープ済みの HTML を渡すこと
+function linkTo(url, innerHtml) {
+  return '<a class="issue-link" href="' + esc(url) +
+         '" target="_blank" rel="noopener">' + innerHtml + "</a>";
+}
 async function load() {
   const seq = ++loadSeq;
   const res = await fetch("/api/issues");
@@ -998,6 +987,115 @@ tick();
 """
 
 
+# 成果物の別タブ表示ページ（GET /artifact?num=<番号>&name=<ファイル名>）。
+# 本文はサーバ側で HTML エスケープして <pre> に埋め込む。スクリプト・スタイルは
+# 応答ごとの nonce 付きのものだけを CSP で許可し、外部リソースは読まない。
+# <pre> 直後の改行は HTML の仕様で読み飛ばされるため、本文先頭の改行を
+# 失わないよう、テンプレート側で1つ改行を入れてある。
+ARTIFACT_PAGE_HTML = """<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style nonce="__NONCE__">
+body { font-family: sans-serif; margin: 1.2em; color: #222; }
+h1 { font-size: 1.2em; margin: 0 0 0.6em; }
+.toolbar { position: sticky; top: 0; background: #fff; padding: 0.4em 0;
+           border-bottom: 1px solid #ddd; }
+.toolbar button { margin-right: 0.4em; padding: 0.3em 1em; cursor: pointer; }
+#copy-status { margin-left: 0.4em; font-size: 0.9em; }
+#copy-status.ok { color: #2e7d32; font-weight: bold; }
+#copy-status.ng { color: #c62828; }
+#body { margin: 0.8em 0 0; padding: 0.8em; border: 1px solid #bbb;
+        white-space: pre-wrap; word-break: break-word;
+        font-family: monospace; font-size: 0.9em; }
+.error { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>__HEADING__</h1>
+__CONTENT__
+</body>
+</html>
+"""
+
+ARTIFACT_PAGE_CONTENT = """<div class="toolbar">
+<button id="copy-btn" type="button">本文をコピー</button>
+<button id="select-btn" type="button">本文を全選択</button>
+<span id="copy-status" role="status" aria-live="polite"></span>
+</div>
+<pre id="body">
+__BODY__</pre>
+<script nonce="__NONCE__">
+"use strict";
+(function () {
+  const pre = document.getElementById("body");
+  const status = document.getElementById("copy-status");
+  let timer = null;
+  function show(msg, cls) {
+    status.textContent = msg;
+    status.className = cls;
+    if (timer) clearTimeout(timer);
+    if (cls === "ok") timer = setTimeout(function () {
+      status.textContent = ""; status.className = "";
+    }, 4000);
+  }
+  function selectBody() {
+    const range = document.createRange();
+    range.selectNodeContents(pre);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  // クリップボード API が使えない環境向け：選択してから execCommand で試す
+  function fallbackCopy() {
+    selectBody();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    if (ok) show("コピーしました（" + pre.textContent.length + " 文字）", "ok");
+    else show("自動コピーできませんでした。本文を選択したので Ctrl+C（Mac は ⌘+C）でコピーしてください", "ng");
+  }
+  document.getElementById("copy-btn").addEventListener("click", function () {
+    const text = pre.textContent;
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () {
+        show("コピーしました（" + text.length + " 文字）", "ok");
+      }, fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  });
+  document.getElementById("select-btn").addEventListener("click", function () {
+    selectBody();
+    show("本文を選択しました。Ctrl+C（Mac は ⌘+C）でコピーできます", "");
+  });
+})();
+</script>"""
+
+
+def render_artifact_page(number: int | None, name: str | None,
+                         text: str | None, error: str | None) -> tuple[str, str]:
+    """別タブ表示ページの HTML と、その CSP 用 nonce を返す。"""
+    nonce = secrets.token_urlsafe(16)
+    if number is not None and name is not None:
+        label = f"#{number} {name}"
+    else:
+        label = "成果物"
+    if error is None:
+        content = (ARTIFACT_PAGE_CONTENT
+                   .replace("__NONCE__", nonce)
+                   .replace("__BODY__", html.escape(text or "", quote=False)))
+    else:
+        content = f'<p class="error">{html.escape(error)}</p>'
+    page = (ARTIFACT_PAGE_HTML
+            .replace("__NONCE__", nonce)
+            .replace("__TITLE__", html.escape(label))
+            .replace("__HEADING__", html.escape(label))
+            .replace("__CONTENT__", content))
+    return page, nonce
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "WebUI/1"
 
@@ -1065,7 +1163,61 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             self._get_artifact(int(m.group(1)), parsed.query)
             return
+        if parsed.path == "/artifact":
+            self._get_artifact_page(parsed.query)
+            return
         self._send_json(404, {"error": "not found"})
+
+    def _send_artifact_page(self, code: int, number: int | None,
+                            name: str | None, text: str | None = None,
+                            error: str | None = None) -> None:
+        page, nonce = render_artifact_page(number, name, text, error)
+        body = page.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        # nonce 付きのスクリプト・スタイル以外は実行・適用させない
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                         f"style-src 'nonce-{nonce}'; base-uri 'none'; "
+                         "form-action 'none'; frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _get_artifact_page(self, query: str) -> None:
+        """成果物の別タブ表示ページ。判定・ステータスは artifact API に揃える。
+
+        番号が不正（ASCII 数字 1〜9 桁でない・無い・複数）は、API で
+        パスが一致しない場合と同じく 404。name の個数違い・許可リスト外は
+        400、成果物が無ければ 404（read_artifact をそのまま使う）。
+        """
+        params = parse_qs(query, keep_blank_values=True)
+        nums = params.get("num") or []
+        if len(nums) != 1 or not ARTIFACT_NUM_RE.fullmatch(nums[0]):
+            self._send_artifact_page(404, None, None, error="issue 番号が不正です")
+            return
+        number = int(nums[0])
+        names = params.get("name") or []
+        if len(names) != 1:
+            self._send_artifact_page(400, number, None,
+                                     error="name を1つ指定してください")
+            return
+        name = names[0]
+        # 見出しに出す名前は許可リスト内のものだけ（入力文字列をそのまま出さない）
+        shown = name if name in ARTIFACT_NAMES else None
+        try:
+            text = read_artifact(H.load_config(), number, name)
+        except ArtifactError as e:
+            self._send_artifact_page(e.code, number, shown, error=e.message)
+            return
+        except Exception as e:
+            self._send_artifact_page(500, number, shown,
+                                     error=f"成果物の取得に失敗しました: {e}")
+            return
+        self._send_artifact_page(200, number, shown, text=text)
 
     def _get_artifact(self, number: int, query: str) -> None:
         names = parse_qs(query, keep_blank_values=True).get("name") or []
