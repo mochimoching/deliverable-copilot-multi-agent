@@ -43,5 +43,6 @@
   "原因",
   "対応方針"
  ],
- "translation_min_ratio": 0.35
+ "translation_min_ratio": 0.35,
+ "webui_port": 8765
 }
