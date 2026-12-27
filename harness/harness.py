@@ -29,7 +29,7 @@ harness/runs/ にフォールバックする。--runs-dir の明示指定は上�
     python3 harness.py --retranslate-titles  # タイトルが未訳の件だけ翻訳を再実行
     python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
     python3 harness.py --fetch-only --check-updates  # 取得＋完了済み件の更新チェック
-    python3 harness.py --force-items 5158  # 完了済みの件を再取得して最初から再実行
+    python3 harness.py --force-items 5158  # 完了済み・失敗の件を再取得して最初から再実行
     python3 harness.py --target spring-batch --status  # 対象を選んで実行（#49）
     python3 harness.py --backend claude --limit 1  # AI サービスを選んで実行（#51）
 
@@ -1569,8 +1569,9 @@ def main() -> int:
                     help="--fetch-only と併用。完了済み件の GitHub 側更新を"
                          "確認し、保存先の stale.json に記録する")
     ap.add_argument("--force-items", type=str, default=None,
-                    help="指定した件（完了済みを含む）を再取得し、状態を初期化して"
-                         "翻訳から再実行する（成果物は上書き。カンマ区切り）")
+                    help="指定した件（完了済み・失敗を含む）を再取得し、状態を初期化して"
+                         "翻訳から再実行する（成果物は上書き。カンマ区切り。"
+                         "--reset-failed と併用しても指定件は途中段階へ戻さない）")
     ap.add_argument("--target", type=str, default=None,
                     help="対象の name（config の targets。省略時は先頭の対象）")
     ap.add_argument("--backend", type=str, default=None,
@@ -1677,6 +1678,10 @@ def main() -> int:
 
     if args.reset_failed:
         for key, rec in state["items"].items():
+            # --force-items の件は最初からやり直すため途中段階へは戻さない（#57）。
+            # 再取得に失敗した場合も failed のまま残る（件は元のまま）
+            if key in {str(n) for n in force_items}:
+                continue
             if rec.get("status") == "failed":
                 wd = os.path.join(RUNS_DIR, f"{key}")
                 if os.path.exists(os.path.join(wd, "review.json")):
