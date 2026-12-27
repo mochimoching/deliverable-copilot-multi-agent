@@ -74,15 +74,25 @@ def _attach_auth(req) -> None:
     add_surrogate_to_request(req, CONNECTOR, allowed_hosts=ALLOWED_HOSTS)
 
 
+class RateLimited(RuntimeError):
+    """レート制限に達した（rate_limit_wait=False のクライアントで待たずに返す）。"""
+
+
 class GitHubClient:
-    def __init__(self, owner, repo):
+    def __init__(self, owner, repo, *, timeout=60, rate_limit_wait=True):
         self.owner = owner
         self.repo = repo
         self.base = f"{GITHUB_API}/repos/{self.owner}/{self.repo}"
+        # 追加質問（#61）の探索は画面の応答待ちの中で行うため、短いタイムアウトで
+        # レート制限時も待たずに失敗させる（取得工程は従来どおり待って再試行）
+        self.timeout = timeout
+        self.rate_limit_wait = rate_limit_wait
 
     # ---- 基本取得 ----
     def _get(self, url, params=None, accept=None):
-        """レート制限（403 + X-RateLimit-Remaining: 0）時はリセットまで待って再試行。"""
+        """レート制限（403/429 + X-RateLimit-Remaining: 0）時はリセットまで待って再試行。
+
+        rate_limit_wait=False の場合は待たずに RateLimited を送出する。"""
         if params:
             url = url + "?" + urllib.parse.urlencode(params)
         resp = None
@@ -94,13 +104,19 @@ class GitHubClient:
             _attach_auth(req)
             opener = urllib.request.build_opener(NoRedirect())
             try:
-                with opener.open(req, timeout=60) as r:
+                with opener.open(req, timeout=self.timeout) as r:
                     resp = _Resp(r.status, r.headers, r.read())
             except urllib.error.HTTPError as e:
                 resp = _Resp(e.code, e.headers, e.read())
-            if (resp.status_code == 403
+            # 取得工程（rate_limit_wait=True）は従来どおり 403 のみ対象にする
+            limited_codes = (403,) if self.rate_limit_wait else (403, 429)
+            if (resp.status_code in limited_codes
                     and resp.headers.get("X-RateLimit-Remaining") == "0"):
                 reset = int(resp.headers.get("X-RateLimit-Reset", "0"))
+                if not self.rate_limit_wait:
+                    raise RateLimited(
+                        "GitHub API のレート制限に達しています（あと約 "
+                        f"{max(0, reset - int(time.time()))} 秒で解除）")
                 wait = max(5, min(reset - int(time.time()) + 5, 3700))
                 print(f"rate limit: {wait}秒待機して再試行します ({url})",
                       flush=True)
@@ -194,6 +210,71 @@ class GitHubClient:
             latest = prs[-1]
         return latest
 
+    # ---- 追加質問の関連PR・コミット探索（#61） ----
+    def find_related_refs(self, number, events=None):
+        """タイムラインから関連 PR・コミット参照・相互参照 issue を全部拾う。
+
+        find_closing_reference（取得工程の diff 用。1件だけ選ぶ）とは別に、
+        候補を絞らず返す。戻り値 {"prs": [...], "commits": [...], "issues": [...]}。
+        PR・issue は相互参照元のリポジトリ（repo: "owner/repo"）を持つ。
+        """
+        if events is None:
+            events = self.get_timeline(number)
+        prs, commits, issues = {}, {}, {}
+        here = f"{self.owner}/{self.repo}".lower()
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            et = ev.get("event")
+            if et == "cross-referenced":
+                src = (ev.get("source") or {}).get("issue") or {}
+                if not isinstance(src.get("number"), int):
+                    continue
+                repo = ((src.get("repository") or {}).get("full_name")
+                        or _repo_from_api_url(src.get("repository_url")) or here)
+                key = (repo.lower(), src["number"])
+                item = {"number": src["number"], "repo": repo,
+                        "same_repo": repo.lower() == here,
+                        "title": src.get("title") or "",
+                        "state": src.get("state") or "",
+                        "url": src.get("html_url") or "",
+                        "created_at": ev.get("created_at") or ""}
+                if "pull_request" in src:
+                    item["merged_at"] = (src.get("pull_request") or {}).get("merged_at")
+                    prs.setdefault(key, item)
+                else:
+                    issues.setdefault(key, item)
+            elif et in ("closed", "referenced") and ev.get("commit_id"):
+                sha = ev["commit_id"]
+                commits.setdefault(sha, {"sha": sha, "event": et,
+                                         "created_at": ev.get("created_at") or "",
+                                         "commit_url": ev.get("commit_url") or ""})
+        return {"prs": list(prs.values()), "commits": list(commits.values()),
+                "issues": list(issues.values())}
+
+    def get_pull(self, number):
+        return self._get(f"{self.base}/pulls/{number}").json()
+
+    def list_pr_commits(self, number, max_commits=100):
+        items = self._get(f"{self.base}/pulls/{number}/commits",
+                          params={"per_page": min(100, max_commits)}).json()
+        return items[:max_commits]
+
+    def get_commit(self, sha, commit_url=None):
+        """コミット1件（メッセージ・日時・変更ファイル）。commit_url は
+        タイムラインの commit_url（別リポジトリのコミットの場合がある）。
+        api.github.com の /repos/ 以外は使わない。"""
+        url = f"{self.base}/commits/{sha}"
+        if commit_url and commit_url.startswith(f"{GITHUB_API}/repos/"):
+            url = commit_url
+        return self._get(url).json()
+
+    def search_commits(self, query, per_page=5):
+        """コミット検索（GET /search/commits）。新しいコミットから返す。"""
+        return self._get(f"{GITHUB_API}/search/commits",
+                         params={"q": query, "per_page": per_page,
+                                 "sort": "committer-date", "order": "desc"}).json()
+
     def get_pr_diff(self, number, max_size):
         r = self._get(f"{self.base}/pulls/{number}",
                       accept="application/vnd.github.v3.diff")
@@ -203,6 +284,16 @@ class GitHubClient:
         r = self._get(f"{self.base}/commits/{sha}",
                       accept="application/vnd.github.v3.diff")
         return r.text, f"https://github.com/{self.owner}/{self.repo}/commit/{sha}"
+
+
+def _repo_from_api_url(url):
+    """https://api.github.com/repos/<owner>/<repo> から "owner/repo" を取り出す。"""
+    prefix = f"{GITHUB_API}/repos/"
+    if isinstance(url, str) and url.startswith(prefix):
+        parts = url[len(prefix):].split("/")
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            return f"{parts[0]}/{parts[1]}"
+    return None
 
 
 def normalize_issue(raw, comments, closing_reference):
