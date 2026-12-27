@@ -20,14 +20,15 @@
 | `validate.py` | 決定的検証8項目（JSONスキーマ、必須セクション、見出し前混入ガード、識別子、計画契約、権限逸脱ほか）＋翻訳検証＋後処理（AI明示・#参照リンク化） |
 | `guidelines/` | 役割の基準になるガイドライン3本（TRANSLATION／SUMMARY／REVIEW）。同梱 |
 | `config.json` | モデル固定（claude-sonnet-5.5）、予算 warn 300 / stop 600、入力閾値、必須セクション、取得設定（`fetch`）、ガイドラインの場所（`guidelines_dir`、既定は同梱の `guidelines`）等 |
-| `inputs/` | 自前取得の保存先（`<repo>/<milestone>/<state>/current/markdown/` に `issues/` と `issues_diff/`） |
+| `targets.py` | 対象（config の `targets`、無ければ `fetch`）の解決。harness／fetcher／webui で共有（#49） |
+| `inputs/` | 自前取得の保存先（`<owner>/<repo>/<milestone>/<state>/current/markdown/` に `issues/` と `issues_diff/`） |
 | `../outputs/run/` | 実行状態と成果物の保存先（下記） |
 
 ## 実行状態と成果物（outputs/run/{owner}/{repo}/{milestone}/）
 
 既定の保存先は、リポジトリルート（ハーネスフォルダの親）基準の
-`outputs/run/{fetch.owner}/{fetch.repo}/{fetch.milestone}/` です
-（owner/repo/milestone は `config.json` の `fetch` 節の値。対象ごとに
+`outputs/run/{owner}/{repo}/{milestone}/` です
+（owner/repo/milestone は選択した対象の値。後述の「複数の対象」参照。対象ごとに
 状態と予算の累積が分かれます）。config の fetch にこれらが欠けている
 場合は、従来の `harness/runs/` にフォールバックします。`--runs-dir` の
 明示指定は上書きとして残り、指定時はハーネスフォルダ基準で解決します
@@ -61,7 +62,43 @@ python3 harness.py --fetch-only --check-updates  # 取得＋完了済み件の�
 python3 harness.py --force-items 5158  # 指定件を再取得し、成果物を上書きして翻訳から再実行
 python3 harness.py --backfill-translate  # done 済みの件に翻訳だけ補完
 python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
+python3 harness.py --target spring-projects/spring-batch@6.1.0-RC1 --status  # 対象を選ぶ（省略時は先頭の対象）
+python3 harness.py --target batch-6.0 --fetch-only --check-updates      # name を付けた対象の取得
 ```
+
+`--target` は通常実行・`--status`・`--fetch-only`・`--check-updates`・
+`--force-items`・`--backfill-translate` 等のすべてに効きます（入力の保存先・
+成果物の保存先・除外・予算ガードの累計がその対象のものになります）。
+存在しない name を指定するとエラー終了します（終了コード 2、設定済みの
+name を表示）。
+
+### 複数の対象（config.json の `targets`、#49）
+
+```json
+"targets": [
+  {"owner": "spring-projects", "repo": "spring-batch",
+   "milestone": "6.1.0-RC1", "state": "closed",
+   "exclude_issues": [3757, 4169, 4804]},
+  {"name": "batch-6.0", "owner": "spring-projects", "repo": "spring-batch",
+   "milestone": "6.0.0", "state": "closed"}
+]
+```
+
+- 各要素：`owner`／`repo`／`milestone`／`state` は必須、`name` は省略可
+  （省略時の表示名は `owner/repo@milestone`）、`exclude_issues` は省略可
+  （指定するとトップレベルの `exclude_issues` をその対象だけ置き換える）。
+- `fetch` 節は全対象の共通設定（`enabled`／`max_issues`／`max_comments`／
+  `max_diff_size`／`order`／`issue_numbers`）として残ります。`targets` がある
+  場合、`fetch` の owner／repo／milestone／state は使われません。
+- `targets` が無い／空なら、従来どおり `fetch` の owner／repo／milestone／state
+  が唯一の対象です（後方互換）。
+- name の重複、必須項目の欠落・空、owner／repo／milestone が同じ対象の重複
+  （成果物の保存先が衝突するため）は、ハーネス・Web UI の起動時と実行時に
+  エラーになります。
+- `input_base`（外部入力フォルダ）は共通設定のままです。複数対象で使うと
+  全対象が同じ入力を読むので、複数対象では null（自前取得）で使ってください。
+- Web UI では、対象が2件以上あると画面上部のリストボックスで切り替えます
+  （詳細は `../docs/setup-guide.md` の「共通：Web UI」）。
 
 ### Web UI（webui.py）
 
@@ -91,15 +128,22 @@ Web UI からの実行のハーネス出力は保存先直下の `webui-run.log`
     サロゲート経由）を使います。他の環境では使えないので、その場合は
     `GITHUB_TOKEN` を設定してください。どちらの経路でも、トークンの
     実値がファイルやログに残ることはありません。
-- 設定は `config.json` の `fetch` 節です：`owner` / `repo` / `milestone` /
-  `state`（closed）/ `order`（asc/desc）/ `max_issues` / `issue_numbers`
+- 設定は `config.json` の `targets`（対象ごと：`owner` / `repo` / `milestone` /
+  `state`）と `fetch` 節（共通）です。`targets` が無い場合は `fetch` 節の `owner` /
+  `repo` / `milestone` / `state`（closed）を使います。共通設定：`order`（asc/desc）/ `max_issues` / `issue_numbers`
   （null なら一覧から取得）/ `max_comments` / `max_diff_size`。
-  対象の除外は従来どおりトップレベルの `exclude_issues` が唯一の指定場所で、
+  対象の除外はトップレベルの `exclude_issues`（`targets` の各要素に
+  `exclude_issues` があればそちらで置き換え）で、
   取得・処理の両方に効きます。ただし番号を明示した場合
   （`fetch.issue_numbers` または `--fetch-numbers`）は明示指定を優先し、
   除外を適用しません。
-- 保存先は `inputs/<repo>/<milestone>/<state>/current/markdown/` で、
-  レイアウトは従来の input_base と同一です。既にファイルがある件は
+- 保存先は `inputs/<owner>/<repo>/<milestone>/<state>/current/markdown/` で、
+  `markdown/` 以下のレイアウトは従来の input_base と同一です（#49 で owner を
+  追加。同名 repo の別 owner と衝突させないため）。旧レイアウト
+  `inputs/<repo>/...` の取得済み入力は読まれないので、再取得してください
+  （`inputs/` は git 管理外。通常実行・`--fetch-only`・Web UI の「issue を取得」で
+  未取得分として取り直されます。旧フォルダは不要なら削除して構いません）。
+  成果物（outputs/run/）の保存先は変わらないので、完了済みの件はそのまま完了扱いです。既にファイルがある件は
   再取得しません（`--force-fetch` の明示指定でのみ取り直します）。
 - 通常実行（自前取得モード）では、処理前に未取得分を自動で取得します。
   エラー（レート制限含む）が発生したら、その時点で中止して報告します。
