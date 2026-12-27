@@ -38,7 +38,7 @@ import re
 import shutil
 import sys
 import time
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -482,7 +482,7 @@ def run_translator_step(cfg, state, num: int, workdir: str) -> bool:
             body = V.linkify(translated, fetch_cfg.get("owner", ""),
                              fetch_cfg.get("repo", ""))
             final_text = (V.attribution_line(cfg["model"], "translation",
-                                             date.today())
+                                             datetime.now())
                           + "\n\n" + body.strip("\n") + "\n")
             a_ok, a_det = V.validate_attribution(final_text, "translation")
             det["attribution"] = a_det
@@ -512,13 +512,15 @@ def run_translator_step(cfg, state, num: int, workdir: str) -> bool:
 
 # ---------------------------------------------------------------- item flow
 def postprocess_final(cfg, final_raw: str, translated_text: str | None,
-                      today) -> tuple[str, str, dict]:
+                      now: datetime) -> tuple[str, str, dict]:
     """final.md への決定的後処理（冪等。2回適用しても結果は同じ）。
 
     混入した AI明示を除去 → 先頭の既存 H1 を除去 → 見出し前ガード →
     #参照リンク化（フェンス外のみ）→「AI明示 → 空行 → # 日本語タイトル →
     空行 → 本文」に組み立てる。日本語タイトルは translated.md の先頭 H1
     （無い／取れない場合はタイトル無し）。
+
+    now は AI明示に書く生成日時（ローカル時刻の datetime）。
 
     戻り値: (final.md の全文, タイトル・AI明示を除いた本文, 記録用の辞書)
     """
@@ -529,7 +531,7 @@ def postprocess_final(cfg, final_raw: str, translated_text: str | None,
     fetch_cfg = cfg.get("fetch", {})
     body = V.linkify(body, fetch_cfg.get("owner", ""),
                      fetch_cfg.get("repo", ""))
-    final_text = (V.attribution_line(cfg["model"], "summary", today)
+    final_text = (V.attribution_line(cfg["model"], "summary", now)
                   + "\n\n" + V.add_title(body, title_ja).strip("\n") + "\n")
     return final_text, body, {
         "attribution": True, "linkify": True, "preamble_guard": applied,
@@ -773,7 +775,7 @@ def process_item(cfg, state, num: int) -> None:
         with open(translated_path, encoding="utf-8") as f:
             translated_text = f.read()
     final_text, body, pp = postprocess_final(cfg, final_raw, translated_text,
-                                             date.today())
+                                             datetime.now())
     title_ja = pp["title"]
     applied = pp["preamble_guard"]
     if final_text != final_raw:

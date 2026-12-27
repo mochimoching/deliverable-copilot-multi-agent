@@ -87,16 +87,24 @@ def validate_review(text: str) -> tuple[bool, dict]:
 # AI明示はモデルに書かせず、ハーネスが後処理でちょうど1行だけ付与する。
 # リンク化もモデル任せにせず、コードフェンス外だけを決定的に変換する。
 
+# 日時部分。時刻付き（#41 以降の出力：「2026年12月27日 18:54:00」）と
+# 時刻なしの旧形式（「2026年12月27日」）の両方を受理する。旧形式は既存成果物の
+# 再検証と、モデルが旧形式で混入させた行の除去のために残している。
+# 除去用（汎用）は日付と時刻の間の空白の有無・桁数に寛容にし、
+# 様式検証用はハーネスの出力どおり「半角スペース1つ＋ゼロ埋め2桁ずつ」に限る。
+_ATTR_DATE = r"\d{4}年\d{1,2}月\d{1,2}日"
+_ATTR_DATETIME_LOOSE = _ATTR_DATE + r"(?:\s*\d{1,2}:\d{2}:\d{2})?"
+_ATTR_DATETIME_STRICT = _ATTR_DATE + r"(?: \d{2}:\d{2}:\d{2})?"
 _ATTR_GENERIC_RE = re.compile(
     r"^\s*\*（?このドキュメントは生成AI\(.+\)によって"
-    r"\d{4}年\d{1,2}月\d{1,2}日に生成されました）?。?\*?\s*$")
+    + _ATTR_DATETIME_LOOSE + r"に生成されました）?。?\*?\s*$")
 _ATTR_STYLE_RES = {
     "translation": re.compile(
         r"^\*（このドキュメントは生成AI\(.+\)によって"
-        r"\d{4}年\d{1,2}月\d{1,2}日に生成されました）\*$"),
+        + _ATTR_DATETIME_STRICT + r"に生成されました）\*$"),
     "summary": re.compile(
         r"^\*このドキュメントは生成AI\(.+\)によって"
-        r"\d{4}年\d{1,2}月\d{1,2}日に生成されました。\*$"),
+        + _ATTR_DATETIME_STRICT + r"に生成されました。\*$"),
 }
 
 
@@ -115,15 +123,21 @@ def attribution_model_display(model: str) -> str:
     return f"GitHub Copilot / {pretty_model(model)}"
 
 
-def attribution_line(model: str, style: str, d) -> str:
+def attribution_line(model: str, style: str, now) -> str:
     """ガイドライン指定形式の AI明示行を1行作る。
 
     style="translation": *（このドキュメントは生成AI(...)によって...）*
     style="summary":     *このドキュメントは生成AI(...)によって...。*
     （様式の違いは Claude 側成果物の実形式に合わせたもの）
+
+    now は生成日時（datetime。呼び出し側でローカル時刻の datetime.now() を
+    渡す）。日付は従来どおりゼロ埋めなし、時刻はゼロ埋め2桁ずつで
+    「2026年12月27日 18:54:00に生成されました」の形にする（#41）。
+    ガイドライン記載の形式（日付のみ）より時刻の分だけ詳しい。
     """
     base = (f"このドキュメントは生成AI({attribution_model_display(model)})"
-            f"によって{d.year}年{d.month}月{d.day}日に生成されました")
+            f"によって{now.year}年{now.month}月{now.day}日 "
+            f"{now.hour:02d}:{now.minute:02d}:{now.second:02d}に生成されました")
     if style == "translation":
         return f"*（{base}）*"
     return f"*{base}。*"
