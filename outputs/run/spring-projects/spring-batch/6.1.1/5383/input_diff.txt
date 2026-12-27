@@ -1,0 +1,45 @@
+Issue #5383: Align PostgreSQL Testcontainers image version across integration tests
+Reference: PR #5401 (2026-05-24T09:18:00Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5401
+
+--- Diff ---
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/PostgreSQLJobRepositoryIntegrationTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/PostgreSQLJobRepositoryIntegrationTests.java
+index 699539de76..297795fe26 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/PostgreSQLJobRepositoryIntegrationTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/PostgreSQLJobRepositoryIntegrationTests.java
+@@ -57,7 +57,7 @@
+ class PostgreSQLJobRepositoryIntegrationTests {
+ 
+ 	// TODO find the best way to externalize and manage image versions
+-	private static final DockerImageName POSTGRESQL_IMAGE = DockerImageName.parse("postgres:17.5");
++	private static final DockerImageName POSTGRESQL_IMAGE = DockerImageName.parse("postgres:18.1");
+ 
+ 	@Container
+ 	public static PostgreSQLContainer postgres = new PostgreSQLContainer(POSTGRESQL_IMAGE);
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/support/PostgresPagingQueryProviderIntegrationTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/support/PostgresPagingQueryProviderIntegrationTests.java
+index 026f4c631e..68c847be25 100644
+--- a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/support/PostgresPagingQueryProviderIntegrationTests.java
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/support/PostgresPagingQueryProviderIntegrationTests.java
+@@ -40,7 +40,7 @@
+ class PostgresPagingQueryProviderIntegrationTests extends AbstractPagingQueryProviderIntegrationTests {
+ 
+ 	// TODO find the best way to externalize and manage image versions
+-	private static final DockerImageName POSTGRESQL_IMAGE = DockerImageName.parse("postgres:17.5");
++	private static final DockerImageName POSTGRESQL_IMAGE = DockerImageName.parse("postgres:18.1");
+ 
+ 	@Container
+ 	public static PostgreSQLContainer postgres = new PostgreSQLContainer(POSTGRESQL_IMAGE);
+diff --git a/spring-batch-samples/src/test/java/org/springframework/batch/samples/jpa/PostgreSQLJpaIntegrationTests.java b/spring-batch-samples/src/test/java/org/springframework/batch/samples/jpa/PostgreSQLJpaIntegrationTests.java
+index e7b2654434..cf389d4d40 100644
+--- a/spring-batch-samples/src/test/java/org/springframework/batch/samples/jpa/PostgreSQLJpaIntegrationTests.java
++++ b/spring-batch-samples/src/test/java/org/springframework/batch/samples/jpa/PostgreSQLJpaIntegrationTests.java
+@@ -66,7 +66,7 @@
+ class PostgreSQLJpaIntegrationTests {
+ 
+ 	// TODO find the best way to externalize and manage image versions
+-	private static final DockerImageName POSTGRESQL_IMAGE = DockerImageName.parse("postgres:17.5");
++	private static final DockerImageName POSTGRESQL_IMAGE = DockerImageName.parse("postgres:18.1");
+ 
+ 	@Container
+ 	public static PostgreSQLContainer postgres = new PostgreSQLContainer(POSTGRESQL_IMAGE);
+

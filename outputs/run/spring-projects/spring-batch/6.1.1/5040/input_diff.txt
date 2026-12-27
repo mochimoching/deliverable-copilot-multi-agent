@@ -1,0 +1,22 @@
+Issue #5040: Add appendix with database related caveats and performance tips and tricks
+Reference: PR #5426 (2026-06-10T00:27:00Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5426
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/readers-and-writers/database.adoc b/spring-batch-docs/modules/ROOT/pages/readers-and-writers/database.adoc
+index a962357913..be069034fe 100644
+--- a/spring-batch-docs/modules/ROOT/pages/readers-and-writers/database.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/readers-and-writers/database.adoc
+@@ -163,8 +163,9 @@ The following example shows how to inject an `ItemReader` into a `Step` in XML:
+ 
+ ====
+ 
+-
+-
++NOTE: When using `JdbcCursorItemReader` with PostgreSQL, the JDBC driver fetches the entire result set into memory by default unless `auto-commit` is disabled on the connection.
++To enable server-side cursoring and avoid out-of-memory errors on large data sets, set `auto-commit` to `false` on the `DataSource` (for example, `spring.datasource.hikari.auto-commit=false` when using HikariCP).
++See the https://jdbc.postgresql.org/documentation/query/#getting-results-based-on-a-cursor[PostgreSQL JDBC documentation] for details.
+ 
+ [[JdbcCursorItemReaderProperties]]
+ ==== Additional Properties
+

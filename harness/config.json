@@ -4,13 +4,13 @@
  "backends": {
   "copilot": {
    "bin": "copilot",
-   "model": "claude-sonnet-5.5",
+   "model": "claude-sonnet-5.6",
    "budget_warn": 300,
    "budget_stop": 600
   },
   "claude": {
    "bin": "claude",
-   "model": "claude-sonnet-5-5",
+   "model": "claude-opus-5-6",
    "budget_warn": 15,
    "budget_stop": 30,
    "role_prompt": "auto",
@@ -39,7 +39,7 @@
  "guidelines_dir": "guidelines",
  "input_base": null,
  "input_warn_chars": 45000,
- "plantuml_jar": null,
+ "plantuml_jar": "../lib/plantuml-1.2026.10.jar",
  "plantuml_java": "java",
  "required_sections": [
   "課題概要",
@@ -62,8 +62,30 @@
     4169,
     4804
    ]
+  },
+  {
+   "owner": "spring-projects",
+   "repo": "spring-batch",
+   "milestone": "6.1.0",
+   "state": "closed",
+   "exclude_issues": [
+    3757,
+    4169,
+    4804
+   ]
+  },
+  {
+   "owner": "spring-projects",
+   "repo": "spring-batch",
+   "milestone": "6.1.1",
+   "state": "closed",
+   "exclude_issues": [
+    3757,
+    4169,
+    4804
+   ]
   }
- ],
+],
  "translation_min_ratio": 0.35,
  "webui_port": 8765
 }

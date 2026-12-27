@@ -1,0 +1,89 @@
+Issue #5460: Document the behavior of ResourcelessTransactionManager regarding transaction synchronization
+Reference: Commit b828a126eda8 (2026-12-09T17:25:50Z)
+URL: https://github.com/spring-projects/spring-batch/commit/b828a126eda8e5b79545607ecdad528025337cbf
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/database-tips-appendix.adoc b/spring-batch-docs/modules/ROOT/pages/database-tips-appendix.adoc
+index 9cf1702213..085c4d7005 100644
+--- a/spring-batch-docs/modules/ROOT/pages/database-tips-appendix.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/database-tips-appendix.adoc
+@@ -272,3 +272,28 @@ as it is discarded with the transaction. PostgreSQL aborts the transaction of th
+ victim, so a retry without a savepoint fails. Rather than retrying deadlocks in the chunk
+ transaction, declare them as skippable, so that the items of the chunk are re-attempted in
+ new transactions.
++
++[[database-tips-jpa]]
++== JPA
++
++[[database-tips-jpa-stale-reads]]
++=== Reading Entities Updated by Another Transaction
++
++Spring Batch components rely on transaction synchronization, which is active for the
++transaction of each chunk (or tasklet) with any transaction manager, including the
++default `ResourcelessTransactionManager`. As a consequence, a JPA `EntityManager` used in
++a step is bound to that transaction and lives for the whole chunk (or tasklet). A query
++for an entity that is already managed by this `EntityManager` returns the cached instance,
++even if the row was updated and committed by another transaction in the meantime (for
++example, a write done in a `REQUIRES_NEW` transaction). In a read-modify-write loop, this
++leads to stale reads and lost updates. Switching the transaction manager of the step (for
++example, to a `JpaTransactionManager`) does not change this behavior, as it comes from
++the scope of the persistence context.
++
++To avoid stale reads, do one of the following:
++
++* Read and write in the same transaction: the `EntityManager` then sees its own updates.
++* If the write has to stay in a separate transaction, read in a short transaction of its
++own, so that each read starts with a fresh `EntityManager`.
++* Clear the persistence context (`EntityManager#clear()`) or refresh the entity
++(`EntityManager#refresh(Object)`) before reading it again.
+diff --git a/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/configuring.adoc b/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/configuring.adoc
+index 1c9a13c49c..f3ebbf133c 100644
+--- a/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/configuring.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/configuring.adoc
+@@ -52,8 +52,12 @@ committed.
+ +
+ NOTE: Note that `repository` defaults to `jobRepository` (provided through `@EnableBatchProcessing`)
+ and `transactionManager` defaults to `transactionManager` (provided from the application context). The
+-transaction manager is optional and defaults to a `ResourcelessTransactionManager`.
+-Also, the `ItemProcessor` is optional, since the item could be
++transaction manager is optional and defaults to a `ResourcelessTransactionManager`, which
++manages no transactional resource and does not commit or roll back anything: if the step
++writes to a transactional resource (like a database), use the transaction manager of that
++resource. See also
++xref:database-tips-appendix.adoc#database-tips-jpa-stale-reads[Reading Entities Updated by Another Transaction]
++for steps that use JPA. Also, the `ItemProcessor` is optional, since the item could be
+ directly passed from the reader to the writer.
+ 
+ 
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/support/transaction/ResourcelessTransactionManager.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/support/transaction/ResourcelessTransactionManager.java
+index ab22cf3c93..0239f7be30 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/support/transaction/ResourcelessTransactionManager.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/support/transaction/ResourcelessTransactionManager.java
+@@ -14,6 +14,26 @@
+ import org.springframework.transaction.support.DefaultTransactionStatus;
+ import org.springframework.transaction.support.TransactionSynchronizationManager;
+ 
++/**
++ * A {@link org.springframework.transaction.PlatformTransactionManager} that manages no
++ * transactional resource: it does not commit or roll back anything. It is the default
++ * transaction manager of steps, and is suitable for steps whose components do not need
++ * transactional guarantees from a resource, like reading and writing files.
++ * <p>
++ * Transaction synchronization is active on purpose (the default
++ * {@code SYNCHRONIZATION_ALWAYS} of {@link AbstractPlatformTransactionManager}), as
++ * Spring Batch components rely on it: {@code TaskletStep} and
++ * {@code TransactionAwareBufferedWriter} (used by {@code FlatFileItemWriter} to discard
++ * the lines of a chunk that is rolled back), among others, register transaction
++ * synchronizations. As a consequence, resources that are bound to the synchronization
++ * scope, like a JPA {@code EntityManager}, live for the whole chunk or tasklet: a JPA
++ * read returns the entity cached by that {@code EntityManager}, even if the row was
++ * updated by another transaction in the meantime (this is the case with any transaction
++ * manager, see the "Database Tips and Tricks" appendix of the reference documentation for
++ * ways to avoid stale reads). If a step writes to a transactional resource, use the
++ * transaction manager of that resource instead (for example, a
++ * {@code JdbcTransactionManager} or a {@code JpaTransactionManager}).
++ */
+ public class ResourcelessTransactionManager extends AbstractPlatformTransactionManager {
+ 
+ 	@Override
+

@@ -1,12 +1,12 @@
 {
  "version": 1,
- "checked_at": "2026-12-27T10:33:39+00:00",
+ "checked_at": "2026-12-27T11:07:39+00:00",
  "target": {
   "owner": "spring-projects",
   "repo": "spring-batch",
   "milestone": "6.1.1"
  },
  "remote_count": 32,
- "checked_done": 0,
+ "checked_done": 1,
  "stale": {}
 }
