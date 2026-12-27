@@ -1,4 +1,4 @@
-"""要約状況確認 Web UI（ステップ2：一覧＋成果物閲覧）。
+"""要約状況確認 Web UI（ステップ3：一覧＋成果物閲覧＋実行制御）。
 
 設計は docs/webui-design.md に従う。Python 標準ライブラリのみで、
 127.0.0.1 にバインドするローカル専用サーバ。状態の正本は従来どおり
@@ -7,16 +7,28 @@ state.json と成果物フォルダに置き、Web UI 専用の DB は持たな�
 ステップ1：GET /（一覧画面）と GET /api/issues。
 ステップ2：GET /api/issues/<番号>/artifact?name=<ファイル名>（設計 §5）と
 一覧画面の成果物表示ペイン（生テキスト表示。設計 §10）。
-実行指示（POST /api/run）はステップ3で、起動時ランダムトークンを
-X-WebUI-Token ヘッダで要求する方式を予定している（設計 §7）。
+ステップ3：POST /api/run と GET /api/run/status（設計 §5・§6）。
+POST には起動ごとのランダムトークンを X-WebUI-Token ヘッダで要求する
+（設計 §7）。ハーネスは [sys.executable, harness.py, --items ...] の
+引数リストで子プロセス起動し、シェルを介さない。
+
+検証用の差し替え口：環境変数 WEBUI_HARNESS_SCRIPT に Python スクリプトの
+パスを指定して起動すると、harness.py の代わりにそのスクリプトを同じ引数で
+起動する（モック検証用。未設定時は通常どおり harness.py）。
 """
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import re
+import secrets
+import subprocess
 import sys
+import threading
+import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -37,11 +49,43 @@ STAGE_LABELS = {
     "fixed": "修正済み",
     "verified": "検証済み",
 }
-STATUS_LABELS = {"done": "完了", "failed": "失敗", "pending": "未要約"}
+STATUS_LABELS = {"done": "完了", "failed": "失敗", "pending": "未要約",
+                 "running": "実行中"}
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 # 番号は ASCII 数字のみ（str.isdigit は全角・他言語の数字も通すため使わない）
 ARTIFACT_PATH_RE = re.compile(r"/api/issues/([0-9]{1,9})/artifact", re.ASCII)
 ARTIFACT_MAX_BYTES = 5 * 1024 * 1024
+
+# ---- 実行制御（設計 §5・§6）
+HARNESS_SCRIPT = os.path.join(HERE, "harness.py")
+HARNESS_OVERRIDE_ENV = "WEBUI_HARNESS_SCRIPT"
+RUN_LOG_NAME = "webui-run.log"
+RUN_MAX_ITEMS = 50
+RUN_BODY_MAX_BYTES = 64 * 1024
+ISSUE_NUMBER_MAX = 999_999_999
+DEFAULT_ESTIMATE_PER_ITEM = 40.0   # 完了実績が無いときの1件あたり概算
+PREFLIGHT_ESTIMATE = 7.0           # 事前確認（preflight）分の概算
+LOG_TAIL_LINES = 40
+LOG_TAIL_BYTES = 16 * 1024
+# ハーネスの進捗行「[i/n] issue #番号 (...)」
+PROGRESS_RE = re.compile(r"\[([0-9]+)/([0-9]+)\] issue #([0-9]+)", re.ASCII)
+ROLE_ORDER = ("translator", "planner", "writer", "reviewer", "fixer")
+ROLE_LABELS = {"translator": "翻訳", "planner": "計画", "writer": "執筆",
+               "reviewer": "レビュー", "fixer": "修正"}
+EXIT_MESSAGES = {
+    0: "正常終了しました",
+    2: "エラーで停止しました（取得エラー・事前確認失敗・致命的エラー等。ログ末尾を確認してください）",
+    3: "予算ガード（stop）により停止しました。残りの件は未要約のままです",
+    130: "中断されました（状態は保存済み）",
+}
+# 画面・API に出さない環境変数（ログ末尾表示時に値を伏せる）
+SECRET_ENV_NAMES = ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN")
+# POST に要求するトークン（Web UI の起動ごとに生成。設計 §7）
+RUN_TOKEN = secrets.token_urlsafe(32)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 class ArtifactError(Exception):
@@ -209,9 +253,308 @@ def collect_payload(cfg: dict) -> dict:
         "total_credits": round(total_credits, 4),
         "budget_warn_credits": cfg.get("budget_warn_credits"),
         "budget_stop_credits": cfg.get("budget_stop_credits"),
+        "estimate": estimate_basis(issues),
         "warnings": warnings,
         "issues": issues,
     }
+
+
+def estimate_basis(issues: list[dict]) -> dict:
+    """概算 credits の根拠（設計 §6）。
+
+    完了済み issue の credits_total 平均（実績が無ければ 40）× 件数
+    ＋ 事前確認分 約7。あくまで目安。
+    """
+    done = [i["credits"] for i in issues
+            if i["status"] == "done" and isinstance(i.get("credits"), (int, float))]
+    if done:
+        per_item = sum(done) / len(done)
+        basis = f"完了 {len(done)} 件の実績平均"
+    else:
+        per_item = DEFAULT_ESTIMATE_PER_ITEM
+        basis = "実績なしのため既定値"
+    return {"per_item": round(per_item, 2), "preflight": PREFLIGHT_ESTIMATE,
+            "basis": basis}
+
+
+def estimate_credits(basis: dict, count: int) -> float:
+    if count <= 0:
+        return 0.0
+    return round(basis["per_item"] * count + basis["preflight"], 1)
+
+
+class RunError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def parse_run_request(body: bytes) -> tuple[list[int], bool | None]:
+    """POST /api/run の本文を検証する（形式のみ。母集合との照合は別）。"""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RunError(400, "本文は JSON で送ってください")
+    if not isinstance(data, dict):
+        raise RunError(400, "本文は {\"items\": [...]} の形で送ってください")
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        raise RunError(400, "items に issue 番号の配列（1件以上）を指定してください")
+    if len(items) > RUN_MAX_ITEMS:
+        raise RunError(400, f"一度に実行できるのは {RUN_MAX_ITEMS} 件までです")
+    numbers: list[int] = []
+    for x in items:
+        # bool は int の派生型なので明示的に除外する。文字列・小数も不可
+        if type(x) is not int or not (1 <= x <= ISSUE_NUMBER_MAX):
+            raise RunError(400, f"issue 番号が不正です: {json.dumps(x, ensure_ascii=False)}")
+        if x in numbers:
+            raise RunError(400, f"issue 番号が重複しています: {x}")
+        numbers.append(x)
+    reset_failed = data.get("reset_failed")
+    if reset_failed is not None and not isinstance(reset_failed, bool):
+        raise RunError(400, "reset_failed は true / false で指定してください")
+    return numbers, reset_failed
+
+
+def _redact(text: str) -> str:
+    for name in SECRET_ENV_NAMES:
+        value = os.environ.get(name)
+        if value and len(value) >= 4:
+            text = text.replace(value, "***")
+    return text
+
+
+def _read_from(path: str, offset: int, max_bytes: int) -> str:
+    """path の offset 以降の末尾 max_bytes 分を文字列で返す。"""
+    try:
+        size = os.path.getsize(path)
+        start = max(offset, size - max_bytes)
+        if start >= size:
+            return ""
+        with open(path, "rb") as f:
+            f.seek(start)
+            data = f.read(size - start)
+    except OSError:
+        return ""
+    text = data.decode("utf-8", errors="replace")
+    if start > offset:  # 途中から読んだ場合、先頭の欠けた行は捨てる
+        text = text.split("\n", 1)[-1]
+    return text
+
+
+def _sum_credits_from(path: str, offset: int) -> float:
+    total = 0.0
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            for line in f:
+                try:
+                    total += float(json.loads(line.decode("utf-8", errors="replace"))
+                                   .get("credits", 0.0))
+                except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
+                    continue
+    except OSError:
+        pass
+    return round(total, 4)
+
+
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+class RunManager:
+    """Web UI が起動したハーネス実行（同時に1つ）を管理する（設計 §6）。
+
+    実行中フラグと子プロセス参照をプロセス内に持つ。Web UI を再起動すると
+    この情報は失われるが、結果は state.json に残る。
+    """
+
+    def __init__(self, script: str, overridden: bool):
+        self.script = script
+        self.overridden = overridden
+        self.lock = threading.Lock()
+        self.info: dict | None = None
+
+    def _active(self) -> bool:
+        return self.info is not None and self.info["exit_code"] is None
+
+    def start(self, cfg: dict, body: bytes) -> dict:
+        with self.lock:
+            if self._active():
+                raise RunError(409, "実行中です。完了してから再度実行してください")
+            numbers, _requested_reset = parse_run_request(body)
+            payload = collect_payload(cfg)
+            by_num = {i["number"]: i for i in payload["issues"]}
+            unknown = [n for n in numbers if n not in by_num]
+            if unknown:
+                raise RunError(400, "一覧にない issue 番号です: "
+                               + ", ".join(str(n) for n in unknown))
+            done = [n for n in numbers if by_num[n]["status"] == "done"]
+            if done:
+                raise RunError(400, "完了済みの issue は実行できません: "
+                               + ", ".join(str(n) for n in done))
+            # 失敗件を含む場合は、リクエストの reset_failed の有無によらず
+            # --reset-failed を付ける（付けないとハーネスがスキップするため）。
+            # 失敗件を含まない場合は付けない（他の失敗件まで戻さないため）。
+            reset_failed = any(by_num[n]["status"] == "failed" for n in numbers)
+            estimate = estimate_credits(payload["estimate"], len(numbers))
+
+            runs_dir = H.default_runs_dir(cfg)
+            os.makedirs(runs_dir, exist_ok=True)
+            log_path = os.path.join(runs_dir, RUN_LOG_NAME)
+            runlog_path = os.path.join(runs_dir, "run-log.jsonl")
+            cmd = [sys.executable, self.script,
+                   "--items", ",".join(str(n) for n in numbers)]
+            if reset_failed:
+                cmd.append("--reset-failed")
+            # 環境変数は親から引き継ぐ（GITHUB_TOKEN は取得に必要。Copilot CLI
+            # への継承除外は copilot_runner 側で処理済み）。出力をログへ逐次
+            # 書かせるため、バッファリング無効と UTF-8 出力だけ追加する。
+            env = dict(os.environ)
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            started_at = now_iso()
+            try:
+                logf = open(log_path, "ab")
+            except OSError as e:
+                raise RunError(500, f"ログファイルを開けませんでした: {e}")
+            try:
+                logf.write((f"\n===== webui run start {started_at} items="
+                            f"{','.join(str(n) for n in numbers)}"
+                            f"{' --reset-failed' if reset_failed else ''}"
+                            f"{' (差し替えスクリプト)' if self.overridden else ''}"
+                            " =====\n").encode("utf-8"))
+                logf.flush()
+                log_offset = logf.tell()
+                proc = subprocess.Popen(
+                    cmd, cwd=HERE, env=env, stdin=subprocess.DEVNULL,
+                    stdout=logf, stderr=subprocess.STDOUT, shell=False)
+            except OSError as e:
+                logf.close()
+                raise RunError(500, f"ハーネスを起動できませんでした: {e}")
+            self.info = {
+                "items": numbers,
+                "reset_failed": reset_failed,
+                "estimate_credits": estimate,
+                "started_at": started_at,
+                "started_mono": time.monotonic(),
+                "finished_at": None,
+                "elapsed_sec": None,
+                "exit_code": None,
+                "pid": proc.pid,
+                "log_path": log_path,
+                "log_offset": log_offset,
+                "runlog_path": runlog_path,
+                "runlog_offset": _file_size(runlog_path),
+                "state_path": os.path.join(runs_dir, "state.json"),
+            }
+            threading.Thread(target=self._watch, args=(proc, logf, self.info),
+                             daemon=True).start()
+            return {"started": True, "items": numbers,
+                    "reset_failed": reset_failed,
+                    "estimate_credits": estimate,
+                    "started_at": started_at}
+
+    def _watch(self, proc: subprocess.Popen, logf, info: dict) -> None:
+        code = proc.wait()
+        finished_at = now_iso()
+        try:
+            logf.write((f"===== webui run end {finished_at} exit={code} =====\n")
+                       .encode("utf-8"))
+            logf.close()
+        except OSError:
+            pass
+        with self.lock:
+            info["finished_at"] = finished_at
+            info["elapsed_sec"] = round(time.monotonic() - info["started_mono"], 1)
+            info["exit_code"] = code
+
+    def _progress(self, info: dict) -> tuple[int | None, set[int], str]:
+        """ログから現在の対象と処理済みの件を読む。"""
+        text = _read_from(info["log_path"], info["log_offset"], 1024 * 1024)
+        seen = [int(m.group(3)) for m in PROGRESS_RE.finditer(text)]
+        current = seen[-1] if seen else None
+        processed = set(seen[:-1])
+        return current, processed, text
+
+    def overlay(self, payload: dict) -> None:
+        """実行中の対象を一覧上「実行中」にする（設計 §4）。"""
+        with self.lock:
+            info = dict(self.info) if self._active() else None
+        if info is None:
+            return
+        current, processed, _ = self._progress(info)
+        targets = set(info["items"])
+        for issue in payload["issues"]:
+            n = issue["number"]
+            if n not in targets or issue["status"] == "done":
+                continue
+            if n == current or n not in processed:
+                issue["status"] = "running"
+                issue["status_label"] = STATUS_LABELS["running"]
+                issue["run_note"] = "処理中" if n == current else "待機中"
+
+    def status(self) -> dict:
+        with self.lock:
+            info = dict(self.info) if self.info is not None else None
+        base = {"harness_override": self.overridden}
+        if info is None:
+            base.update({"running": False, "result": "idle", "items": [],
+                         "started_at": None, "finished_at": None,
+                         "exit_code": None, "log_tail": ""})
+            return base
+        running = info["exit_code"] is None
+        current, _processed, text = self._progress(info)
+        lines = text.splitlines()[-LOG_TAIL_LINES:]
+        roles_done: list[str] = []
+        current_stage = None
+        if current is not None:
+            try:
+                with open(info["state_path"], encoding="utf-8") as f:
+                    rec = (json.load(f).get("items") or {}).get(str(current)) or {}
+                roles = rec.get("roles") or {}
+                roles_done = [r for r in ROLE_ORDER
+                              if isinstance(roles.get(r), dict) and roles[r].get("ok")]
+                current_stage = STAGE_LABELS.get(rec.get("status"))
+            except (OSError, json.JSONDecodeError, AttributeError):
+                pass
+        code = info["exit_code"]
+        if running:
+            result, message = "running", "実行中"
+            elapsed = round(time.monotonic() - info["started_mono"], 1)
+        else:
+            result = "success" if code == 0 else "error"
+            message = EXIT_MESSAGES.get(code, f"異常終了しました（終了コード {code}）")
+            elapsed = info["elapsed_sec"]
+        base.update({
+            "running": running,
+            "result": result,
+            "message": message,
+            "items": info["items"],
+            "reset_failed": info["reset_failed"],
+            "estimate_credits": info["estimate_credits"],
+            "started_at": info["started_at"],
+            "finished_at": info["finished_at"],
+            "elapsed_sec": elapsed,
+            "exit_code": code,
+            "pid": info["pid"],
+            "current_item": current,
+            "current_stage": current_stage,
+            "roles_done": roles_done,
+            "roles_done_labels": [ROLE_LABELS[r] for r in roles_done],
+            "session_credits": _sum_credits_from(info["runlog_path"],
+                                                 info["runlog_offset"]),
+            "log_file": RUN_LOG_NAME,
+            "log_tail": _redact("\n".join(lines)),
+        })
+        return base
+
+
+RUNS: RunManager | None = None
 
 
 INDEX_HTML = """<!DOCTYPE html>
@@ -248,6 +591,32 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
                white-space: pre-wrap; word-break: break-word;
                font-family: monospace; font-size: 0.9em; }
 #viewer-body.error { color: #c62828; }
+.badge.running { background: #1565c0; animation: blink 1.2s ease-in-out infinite; }
+@keyframes blink { 50% { opacity: 0.45; } }
+.selection { margin-top: 0.8em; }
+.selection button { margin-right: 0.4em; padding: 0.3em 0.9em; cursor: pointer; }
+#run-btn { font-weight: bold; }
+#selection-info { margin-left: 0.6em; }
+.mock { background: #ede7f6; border: 1px solid #9575cd; padding: 0.6em 1em;
+        margin-top: 1em; }
+#run-panel { margin-top: 1em; border: 1px solid #90caf9; background: #e3f2fd;
+             padding: 0.6em 1em; }
+#run-panel[hidden] { display: none; }
+#run-panel.success { border-color: #81c784; background: #e8f5e9; }
+#run-panel.error { border-color: #e57373; background: #ffebee; }
+#run-panel p { margin: 0.2em 0; }
+#run-log { margin: 0.4em 0 0; padding: 0.6em; max-height: 40vh; overflow: auto;
+           background: #fff; border: 1px solid #ccc; white-space: pre-wrap;
+           word-break: break-word; font-family: monospace; font-size: 0.85em; }
+#run-error { color: #c62828; margin-top: 0.5em; }
+#confirm-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.4);
+                   display: flex; align-items: center; justify-content: center; }
+#confirm-overlay[hidden] { display: none; }
+#confirm-box { background: #fff; padding: 1.2em 1.5em; max-width: 36em;
+               width: 90%; border-radius: 0.4em; max-height: 85vh; overflow: auto; }
+#confirm-box .warn { color: #b26a00; }
+#confirm-box .actions { margin-top: 1em; text-align: right; }
+#confirm-box .actions button { margin-left: 0.5em; padding: 0.4em 1.2em; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -256,6 +625,14 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
 <p id="target"></p>
 <p id="credits"></p>
 </header>
+<div id="mock-banner" class="mock" hidden>検証モード：環境変数
+WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わりに起動されます。</div>
+<section id="run-panel" hidden>
+<p><strong id="run-headline"></strong></p>
+<p id="run-detail"></p>
+<details id="run-log-box"><summary>ログ末尾（<span id="run-log-name"></span>）</summary>
+<pre id="run-log"></pre></details>
+</section>
 <div class="filters" id="filters">
 <button data-filter="all" class="active">すべて</button>
 <button data-filter="pending">未要約</button>
@@ -263,9 +640,16 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
 <button data-filter="done">完了</button>
 <button id="reload">更新</button>
 </div>
+<div class="selection">
+<button id="select-all" type="button">未要約・失敗をすべて選択</button>
+<button id="select-none" type="button">選択解除</button>
+<button id="run-btn" type="button" disabled>選択した件を要約実行…</button>
+<span id="selection-info"></span>
+<div id="run-error"></div>
+</div>
 <div id="warnings"></div>
 <table>
-<thead><tr><th>番号</th><th>タイトル</th><th>状態</th><th>verdict</th>
+<thead><tr><th></th><th>番号</th><th>タイトル</th><th>状態</th><th>verdict</th>
 <th>消費 credits</th><th>成果物</th></tr></thead>
 <tbody id="rows"></tbody>
 </table>
@@ -275,11 +659,52 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
 <pre id="viewer-body"></pre>
 </section>
 <p class="note">注：ターミナルから直接ハーネスを起動した場合の「実行中」は
-この画面では検出できません。</p>
+この画面では検出できません。実行中のキャンセルは画面からはできません
+（止める場合は Web UI を起動したターミナル側でプロセスを止めてください）。</p>
+<div id="confirm-overlay" hidden>
+<div id="confirm-box" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+<h2 id="confirm-title">要約の実行確認</h2>
+<div id="confirm-body"></div>
+<div class="actions">
+<button id="confirm-cancel" type="button">キャンセル</button>
+<button id="confirm-ok" type="button"><strong>実行する</strong></button>
+</div>
+</div>
+</div>
 <script>
 "use strict";
+const RUN_TOKEN = "__WEBUI_RUN_TOKEN__";
 let allIssues = [];
 let currentFilter = "all";
+let selected = new Set();
+let estimate = {per_item: 40, preflight: 7, basis: ""};
+let budget = {total: 0, warn: null, stop: null};
+let runActive = false;
+let pollTimer = null;
+let loadSeq = 0;
+function selectable(issue) {
+  return !runActive && (issue.status === "pending" || issue.status === "failed");
+}
+function estimateFor(n) {
+  if (n <= 0) return 0;
+  return Math.round((estimate.per_item * n + estimate.preflight) * 10) / 10;
+}
+function updateSelectionInfo() {
+  const n = selected.size;
+  document.getElementById("selection-info").textContent =
+    "選択 " + n + " 件 / 概算 約 " + estimateFor(n).toFixed(1) + " credits" +
+    "（1件あたり " + estimate.per_item.toFixed(1) + "：" + estimate.basis +
+    "、事前確認分 " + estimate.preflight + "）";
+  const btn = document.getElementById("run-btn");
+  btn.disabled = runActive || n === 0;
+  document.getElementById("select-all").disabled = runActive;
+}
+function fmtElapsed(sec) {
+  if (sec == null) return "";
+  const s = Math.floor(sec);
+  const m = Math.floor(s / 60);
+  return m + "分" + String(s % 60).padStart(2, "0") + "秒";
+}
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
     return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
@@ -293,12 +718,18 @@ function render() {
     if (currentFilter !== "all" && issue.status !== currentFilter) continue;
     const tr = document.createElement("tr");
     let sub = "";
-    if (issue.stage) sub = '<div class="sub">' + esc(issue.stage) + "</div>";
+    if (issue.run_note) sub = '<div class="sub">' + esc(issue.run_note) + "</div>";
+    if (issue.stage) sub += '<div class="sub">' + esc(issue.stage) + "</div>";
     else if (issue.status === "pending")
-      sub = '<div class="sub">' + (issue.fetched ? "取得済み" : "未取得") + "</div>";
+      sub += '<div class="sub">' + (issue.fetched ? "取得済み" : "未取得") + "</div>";
     if (issue.failure_reason)
       sub += '<div class="sub">' + esc(issue.failure_reason) + "</div>";
+    const can = selectable(issue);
     tr.innerHTML =
+      '<td><input type="checkbox" class="pick" data-number="' + issue.number +
+        '"' + (can ? "" : " disabled") +
+        (can && selected.has(issue.number) ? " checked" : "") +
+        ' aria-label="#' + issue.number + ' を選択"></td>' +
       "<td>#" + issue.number + "</td>" +
       "<td>" + esc(issue.title || "") + "</td>" +
       '<td><span class="badge ' + issue.status + '">' +
@@ -371,8 +802,14 @@ document.getElementById("viewer-close").addEventListener("click", function () {
   render();
 });
 async function load() {
+  const seq = ++loadSeq;
   const res = await fetch("/api/issues");
   const data = await res.json();
+  if (seq !== loadSeq) return;  // 後から始まった読み込みを優先する
+  if (!res.ok) {
+    document.getElementById("warnings").textContent = data.error || ("HTTP " + res.status);
+    return;
+  }
   const t = data.target || {};
   document.getElementById("target").textContent =
     "対象: " + [t.owner, t.repo, t.milestone].filter(Boolean).join(" / ");
@@ -380,6 +817,9 @@ async function load() {
     "累積 credits: " + data.total_credits.toFixed(2) +
     "（warn " + data.budget_warn_credits +
     " / stop " + data.budget_stop_credits + "）";
+  budget = {total: data.total_credits, warn: data.budget_warn_credits,
+            stop: data.budget_stop_credits};
+  if (data.estimate) estimate = data.estimate;
   const w = document.getElementById("warnings");
   w.innerHTML = "";
   for (const msg of data.warnings || []) {
@@ -389,7 +829,158 @@ async function load() {
     w.appendChild(div);
   }
   allIssues = data.issues || [];
+  // 選択できなくなった件（完了・実行中になった等）は選択から外す
+  const ok = new Set(allIssues.filter(selectable).map(function (i) { return i.number; }));
+  for (const n of Array.from(selected)) if (!ok.has(n)) selected.delete(n);
   render();
+  updateSelectionInfo();
+}
+document.getElementById("rows").addEventListener("change", function (e) {
+  const cb = e.target.closest("input.pick");
+  if (!cb) return;
+  const n = Number(cb.dataset.number);
+  if (cb.checked) selected.add(n); else selected.delete(n);
+  updateSelectionInfo();
+});
+document.getElementById("select-all").addEventListener("click", function () {
+  for (const i of allIssues) if (selectable(i)) selected.add(i.number);
+  render();
+  updateSelectionInfo();
+});
+document.getElementById("select-none").addEventListener("click", function () {
+  selected.clear();
+  render();
+  updateSelectionInfo();
+});
+function selectedIssues() {
+  return allIssues.filter(function (i) { return selected.has(i.number); });
+}
+function addLine(parent, text, cls) {
+  const p = document.createElement("p");
+  if (cls) p.className = cls;
+  p.textContent = text;
+  parent.appendChild(p);
+}
+document.getElementById("run-btn").addEventListener("click", function () {
+  const picks = selectedIssues();
+  if (!picks.length || runActive) return;
+  const est = estimateFor(picks.length);
+  const failed = picks.filter(function (i) { return i.status === "failed"; });
+  const otherFailed = allIssues.filter(function (i) {
+    return i.status === "failed" && !selected.has(i.number);
+  });
+  const body = document.getElementById("confirm-body");
+  body.innerHTML = "";
+  addLine(body, "選択 " + picks.length + " 件: " +
+          picks.map(function (i) { return "#" + i.number; }).join(", "));
+  addLine(body, "概算 約 " + est.toFixed(1) + " credits（目安。1件あたり " +
+          estimate.per_item.toFixed(1) + "：" + estimate.basis +
+          " × " + picks.length + " 件 ＋ 事前確認分 " + estimate.preflight + "）");
+  addLine(body, "この操作は Copilot の credits を消費します。「実行する」を押すまで何も起動しません。");
+  if (failed.length) {
+    addLine(body, "失敗件 " + failed.map(function (i) { return "#" + i.number; }).join(", ") +
+            " を含むため、再実行（--reset-failed 付き）になります。", "warn");
+    if (otherFailed.length)
+      addLine(body, "注意：--reset-failed はハーネスの仕様上、選択していない失敗件 " +
+              otherFailed.map(function (i) { return "#" + i.number; }).join(", ") +
+              " の状態も途中段階（未要約）に戻します（実行はされません）。", "warn");
+  }
+  if (budget.stop != null && budget.total + est > budget.stop)
+    addLine(body, "警告：累積 " + budget.total.toFixed(2) + " ＋ 概算 " + est.toFixed(1) +
+            " が予算ガードの stop " + budget.stop +
+            " を超えます。途中で停止し、残りは未要約のまま残る可能性があります。", "warn");
+  else if (budget.warn != null && budget.total + est > budget.warn)
+    addLine(body, "注意：累積と概算の合計が予算ガードの warn " + budget.warn +
+            " を超えます。", "warn");
+  document.getElementById("confirm-overlay").hidden = false;
+  document.getElementById("confirm-cancel").focus();
+});
+function closeConfirm() {
+  document.getElementById("confirm-overlay").hidden = true;
+}
+document.getElementById("confirm-cancel").addEventListener("click", closeConfirm);
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape") closeConfirm();
+});
+document.getElementById("confirm-ok").addEventListener("click", async function () {
+  const picks = selectedIssues();
+  closeConfirm();
+  const errBox = document.getElementById("run-error");
+  errBox.textContent = "";
+  if (!picks.length) return;
+  const items = picks.map(function (i) { return i.number; });
+  const resetFailed = picks.some(function (i) { return i.status === "failed"; });
+  document.getElementById("run-btn").disabled = true;
+  try {
+    const res = await fetch("/api/run", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-WebUI-Token": RUN_TOKEN},
+      body: JSON.stringify({items: items, reset_failed: resetFailed})
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok) {
+      errBox.textContent = "実行を開始できませんでした（HTTP " + res.status + "）: " +
+        (data.error || "");
+    } else {
+      selected.clear();
+    }
+  } catch (e) {
+    errBox.textContent = "実行を開始できませんでした（" + e + "）";
+  }
+  await tick();
+});
+function renderRun(st) {
+  const panel = document.getElementById("run-panel");
+  document.getElementById("mock-banner").hidden = !st.harness_override;
+  runActive = !!st.running;
+  if (st.result === "idle") { panel.hidden = true; return; }
+  panel.hidden = false;
+  panel.className = st.result === "running" ? "" : st.result;
+  const items = (st.items || []).map(function (n) { return "#" + n; }).join(", ");
+  let head;
+  if (st.result === "running") head = "実行中：" + items;
+  else if (st.result === "success")
+    head = "完了：" + items + "（終了コード " + st.exit_code + "）";
+  else head = "異常終了：" + items + "（終了コード " + st.exit_code + "）— " + st.message;
+  document.getElementById("run-headline").textContent = head;
+  const parts = [];
+  if (st.current_item != null) {
+    let cur = (st.running ? "現在の対象 #" : "最後の対象 #") + st.current_item;
+    cur += "（完了した役割: " +
+      ((st.roles_done_labels || []).join("・") || "なし") + "）";
+    parts.push(cur);
+  } else if (st.running) {
+    parts.push("準備中（取得・事前確認）");
+  }
+  parts.push("今回の消費 " + Number(st.session_credits || 0).toFixed(2) + " credits");
+  parts.push("経過 " + fmtElapsed(st.elapsed_sec));
+  parts.push("開始 " + new Date(st.started_at).toLocaleString());
+  if (st.finished_at) parts.push("終了 " + new Date(st.finished_at).toLocaleString());
+  if (st.reset_failed) parts.push("--reset-failed 付き");
+  if (!st.running && st.result === "success") parts.push(st.message);
+  document.getElementById("run-detail").textContent = parts.join(" / ");
+  document.getElementById("run-log-name").textContent = st.log_file || "";
+  document.getElementById("run-log").textContent = st.log_tail || "";
+  if (st.result === "error") document.getElementById("run-log-box").open = true;
+}
+async function refreshStatus() {
+  const res = await fetch("/api/run/status");
+  const st = await res.json();
+  renderRun(st);
+  return st;
+}
+async function tick() {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  let st = null;
+  try {
+    st = await refreshStatus();
+    await load();
+  } catch (e) {
+    document.getElementById("run-error").textContent = "状態の取得に失敗しました（" + e + "）";
+  }
+  // 実行中は 3 秒間隔でポーリングする（取得失敗時も続ける）
+  if (st === null || st.running) pollTimer = setTimeout(tick, 3000);
 }
 document.getElementById("filters").addEventListener("click", function (e) {
   const f = e.target.dataset && e.target.dataset.filter;
@@ -399,8 +990,8 @@ document.getElementById("filters").addEventListener("click", function (e) {
     b.classList.toggle("active", b.dataset.filter === f);
   render();
 });
-document.getElementById("reload").addEventListener("click", load);
-load();
+document.getElementById("reload").addEventListener("click", tick);
+tick();
 </script>
 </body>
 </html>
@@ -439,18 +1030,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         if parsed.path == "/":
-            self._send(200, INDEX_HTML.encode("utf-8"),
-                       "text/html; charset=utf-8")
+            html = INDEX_HTML.replace("__WEBUI_RUN_TOKEN__", RUN_TOKEN)
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            # トークン入りのページを古いまま使い回させない
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/api/run/status":
+            self._send_json(200, RUNS.status())
             return
         if parsed.path == "/api/issues":
             params = parse_qs(parsed.query)
             status_filter = (params.get("status") or [None])[0]
             if status_filter is not None and status_filter not in STATUS_LABELS:
                 self._send_json(400, {
-                    "error": "status は done / failed / pending のいずれかです"})
+                    "error": "status は done / failed / pending / running のいずれかです"})
                 return
             try:
                 payload = collect_payload(H.load_config())
+                RUNS.overlay(payload)
             except Exception as e:
                 self._send_json(500, {"error": f"一覧の取得に失敗しました: {e}"})
                 return
@@ -488,14 +1090,46 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self) -> None:
+        if not self._host_allowed():
+            self._send_json(403, {"error": "Host ヘッダが許可されていません"})
+            return
+        if urlparse(self.path).path != "/api/run":
+            self._send_json(404, {"error": "not found"})
+            return
+        token = self.headers.get("X-WebUI-Token") or ""
+        if not hmac.compare_digest(token.encode("utf-8", "replace"),
+                                   RUN_TOKEN.encode("utf-8")):
+            self._send_json(403, {"error": "トークンがありません、または一致しません。"
+                                           "画面を再読み込みしてください"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._send_json(400, {"error": "Content-Length が不正です"})
+            return
+        if length > RUN_BODY_MAX_BYTES:
+            self._send_json(413, {"error": "本文が大きすぎます"})
+            return
+        body = self.rfile.read(length) if length else b""
+        try:
+            result = RUNS.start(H.load_config(), body)
+        except RunError as e:
+            self._send_json(e.code, {"error": e.message})
+            return
+        except Exception as e:
+            self._send_json(500, {"error": f"実行の開始に失敗しました: {e}"})
+            return
+        self._send_json(202, result)
+
     def _method_not_allowed(self) -> None:
         if not self._host_allowed():
             self._send_json(403, {"error": "Host ヘッダが許可されていません"})
             return
-        self._send_json(405, {
-            "error": "現在は読み取り専用です（実行指示はステップ3）"})
+        self._send_json(405, {"error": "このメソッドは使えません"})
 
-    do_POST = _method_not_allowed
     do_PUT = _method_not_allowed
     do_DELETE = _method_not_allowed
     do_PATCH = _method_not_allowed
@@ -510,14 +1144,39 @@ def resolve_port(cfg: dict, cli_port: int | None) -> int:
     return DEFAULT_PORT
 
 
+def resolve_harness_script() -> tuple[str, bool]:
+    """起動するスクリプトを決める（差し替え口。モック検証用）。
+
+    環境変数 WEBUI_HARNESS_SCRIPT が空でなければ、そのパスの Python
+    スクリプトを harness.py の代わりに使う。存在しなければ ValueError。
+    """
+    override = os.environ.get(HARNESS_OVERRIDE_ENV, "").strip()
+    if not override:
+        return HARNESS_SCRIPT, False
+    path = os.path.abspath(os.path.expanduser(override))
+    if not os.path.isfile(path):
+        raise ValueError(f"{HARNESS_OVERRIDE_ENV} のファイルがありません: {path}")
+    return path, True
+
+
 def main(argv: list[str] | None = None) -> int:
+    global RUNS
     parser = argparse.ArgumentParser(
-        description="issue 要約状況 Web UI（読み取り専用）")
+        description="issue 要約状況 Web UI（一覧・成果物閲覧・要約実行）")
     parser.add_argument("--port", type=int, default=None,
                         help="ポート番号（config.json の webui_port を上書き）")
     args = parser.parse_args(argv)
     if args.port is not None and not (1 <= args.port <= 65535):
         parser.error("--port は 1〜65535 で指定してください")
+    try:
+        script, overridden = resolve_harness_script()
+    except ValueError as e:
+        print(e)
+        return 1
+    RUNS = RunManager(script, overridden)
+    if overridden:
+        print(f"注意：{HARNESS_OVERRIDE_ENV} が指定されています。実行指示では "
+              f"harness.py の代わりに {script} を起動します（検証用）。", flush=True)
     cfg = H.load_config()
     port = resolve_port(cfg, args.port)
     try:
@@ -532,6 +1191,10 @@ def main(argv: list[str] | None = None) -> int:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n終了します。")
+        status = RUNS.status()
+        if status.get("running"):
+            print(f"注意：実行中のハーネス（pid {status.get('pid')}）があります。"
+                  "結果は state.json に記録されます。")
     finally:
         server.server_close()
     return 0
