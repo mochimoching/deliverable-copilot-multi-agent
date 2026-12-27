@@ -1,0 +1,53 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "should",
+      "location": "課題概要の冒頭文「チャンク指向ステップのリスナーが、チャンクのトランザクションをrollback-onlyにしたまま…」",
+      "reason": "この課題の核となる「rollback-only」が、説明なしで1文目に出てきます。説明は「起こりやすい例」の後の「用語の補足」にあるため、この用語に詳しくない読者は冒頭でつまずきます。",
+      "fix": "冒頭文の直後に「rollback-onlyは、トランザクションに付く『コミット不可、ロールバックのみ可』という印です。内側の処理が失敗すると、例外をcatchしても印は残ります。」を移し、「用語の補足」からrollback-onlyの項目を削除してください。"
+    },
+    {
+      "severity": "should",
+      "location": "業務への影響の1項目目「リスナー内でDB処理を行い、例外をcatchしているジョブは確認が必要です。」",
+      "reason": "「リスナー」とだけ書かれているため、`StepExecutionListener`なども含めて、どこまで点検すればよいか判断できません。アップグレード前の作業に落とし込みにくい書き方です。",
+      "fix": "確認対象を「`ItemWriteListener#afterWrite`または`ChunkListener#afterChunk`の中で、チャンクのトランザクションに参加するDB処理（`@Transactional`メソッドやSpring Data JPAリポジトリの呼び出しなど）を行い、その例外をcatchしているジョブ」と具体的に書き換えてください。"
+    },
+    {
+      "severity": "should",
+      "location": "業務への影響の2項目目「監査ログの保存などが必要な場合は、`REQUIRES_NEW`を使えばこの問題を回避できます。」と3項目目「ライターが`REQUIRES_NEW`を使うなどして…」",
+      "reason": "2項目目は`REQUIRES_NEW`を回避策として勧め、3項目目は重複の原因として挙げています。リスナーでの利用とライターでの利用の違いが示されていないため、使ってよいのか迷います。",
+      "fix": "2項目目の末尾に「ただし、独立してコミットされるため、後でチャンクがロールバックされても監査ログは残ります。」を加え、3項目目の冒頭を「一方、ライター側で`REQUIRES_NEW`を使っている場合は」に変えて、両者を区別してください。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針の「例外メッセージには、原因が`ItemWriteListener`と`ChunkListener`のどちらなのかが示されるため、調査の手がかりになります。」",
+      "reason": "実際のメッセージが載っていないため、アップグレード後にジョブが失敗しても、この修正によるものかをログから照合できません。",
+      "fix": "この文の直後に、通常処理のメッセージ例として「An ItemWriteListener marked the chunk transaction rollback-only after the chunk was written」と「A ChunkListener marked the chunk transaction rollback-only after the chunk was written」の2つを載せてください。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針の表「`ChunkOrientedStep`の追加箇所／確認するタイミング／検知対象」",
+      "reason": "`processChunkSequentially`や`scan`などの内部メソッド名、コミット件数の加算順、`notifyChunkError`の呼び出しまで並べており、diffの羅列に近くなっています。利用者が知りたいのは、どのリスナーのどの場面が検知されるかです。",
+      "fix": "表を削除し、「通常のチャンク処理とスキャン処理のそれぞれで、`afterWrite`の後と`afterChunk`の後に再確認します。」という1文に置き換えてください。"
+    },
+    {
+      "severity": "should",
+      "location": "発生時の結果の表の直後「どちらもアイテム1と2が失われています。…」",
+      "reason": "6.0.6 / 6.1.0-RC1とmainで件数が異なる理由の説明がありません。また、mainでは書き込み件数2とロールバック件数1から異常に気づける可能性がありますが、それも書かれていないため、自分の環境で過去の実行をどう点検すればよいか分かりません。",
+      "fix": "表の直後に「mainでは書き込み件数が読み取り件数より少なく、ロールバック件数も1になるため、件数を比べれば気づける可能性があります。6.0.6と6.1.0-RC1では件数に表れないため、出力先のデータと照合する必要があります。」と追記してください。"
+    },
+    {
+      "severity": "nit",
+      "location": "発生範囲の「並行ステップの場合（`afterWrite`）」",
+      "reason": "「並行ステップ」が何を指すか書かれておらず、パーティショニングや複数ステップの並列実行と混同するおそれがあります。",
+      "fix": "「並行ステップ（`taskExecutor`を設定し、アイテムを複数スレッドで処理するステップ）の場合（`afterWrite`）」と補足してください。"
+    },
+    {
+      "severity": "nit",
+      "location": "原因の「なお、非推奨の`chunk(int, PlatformTransactionManager)`で構築したステップでは、`afterWrite`で同じことが起きると、すでに`UnexpectedRollbackException`で失敗します。」",
+      "reason": "「すでに」の意味が取りにくく、旧来のビルダーを使う読者が、自分のジョブがこのバグの対象かどうかを読み取りにくい文です。",
+      "fix": "「なお、非推奨の`chunk(int, PlatformTransactionManager)`で構築したステップは、この修正の前から、`afterWrite`で同じことが起きると`UnexpectedRollbackException`で失敗します。そのため、`afterWrite`については、データが欠落したまま`COMPLETED`になる問題は起きません。」と書き換えてください。"
+    }
+  ]
+}

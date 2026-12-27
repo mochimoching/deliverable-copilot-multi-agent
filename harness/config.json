@@ -12,7 +12,7 @@
    "bin": "claude",
    "model": "claude-opus-5-6",
    "budget_warn": 15,
-   "budget_stop": 30,
+   "budget_stop": 60,
    "role_prompt": "auto",
    "extra_args": []
   }
