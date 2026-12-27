@@ -511,6 +511,32 @@ def run_translator_step(cfg, state, num: int, workdir: str) -> bool:
 
 
 # ---------------------------------------------------------------- item flow
+def postprocess_final(cfg, final_raw: str, translated_text: str | None,
+                      today) -> tuple[str, str, dict]:
+    """final.md への決定的後処理（冪等。2回適用しても結果は同じ）。
+
+    混入した AI明示を除去 → 先頭の既存 H1 を除去 → 見出し前ガード →
+    #参照リンク化（フェンス外のみ）→「AI明示 → 空行 → # 日本語タイトル →
+    空行 → 本文」に組み立てる。日本語タイトルは translated.md の先頭 H1
+    （無い／取れない場合はタイトル無し）。
+
+    戻り値: (final.md の全文, タイトル・AI明示を除いた本文, 記録用の辞書)
+    """
+    title_ja = V.leading_h1(translated_text) if translated_text else None
+    body = V.strip_attributions(final_raw)
+    body, existing_title = V.strip_leading_title(body)
+    body, applied = V.apply_preamble_guard(body)
+    fetch_cfg = cfg.get("fetch", {})
+    body = V.linkify(body, fetch_cfg.get("owner", ""),
+                     fetch_cfg.get("repo", ""))
+    final_text = (V.attribution_line(cfg["model"], "summary", today)
+                  + "\n\n" + V.add_title(body, title_ja).strip("\n") + "\n")
+    return final_text, body, {
+        "attribution": True, "linkify": True, "preamble_guard": applied,
+        "title": title_ja,
+        "title_action": V.title_action(existing_title, title_ja)}
+
+
 def process_item(cfg, state, num: int) -> None:
     key = str(num)
     base = fetcher.effective_input_base(cfg)
@@ -736,20 +762,24 @@ def process_item(cfg, state, num: int) -> None:
     # 最終成果物への決定的後処理（Claude 側と同じ分担で冪等に適用する）：
     # 混入した AI明示を除去 → 見出し前ガード → #参照リンク化（フェンス外のみ）
     # → AI明示を冒頭にちょうど1行付与
+    # → 日本語タイトル（translated.md の先頭 H1）を AI明示の直後に付与（#39）
+    #   再実行時は先頭の既存 H1 をいったん外してから付け直すため二重にならない。
+    #   既存 H1 が translated.md と異なる場合は translated.md 側に置き換える。
+    #   translated.md が無い／先頭 H1 が取れない場合はタイトル無しで進める
     with open(final_path, encoding="utf-8") as f:
         final_raw = f.read()
-    body = V.strip_attributions(final_raw)
-    body, applied = V.apply_preamble_guard(body)
-    fetch_cfg = cfg.get("fetch", {})
-    body = V.linkify(body, fetch_cfg.get("owner", ""),
-                     fetch_cfg.get("repo", ""))
-    final_text = (V.attribution_line(cfg["model"], "summary", date.today())
-                  + "\n\n" + body.strip("\n") + "\n")
+    translated_text = None
+    if os.path.exists(translated_path):
+        with open(translated_path, encoding="utf-8") as f:
+            translated_text = f.read()
+    final_text, body, pp = postprocess_final(cfg, final_raw, translated_text,
+                                             date.today())
+    title_ja = pp["title"]
+    applied = pp["preamble_guard"]
     if final_text != final_raw:
         with open(final_path, "w", encoding="utf-8") as f:
             f.write(final_text)
-    rec["summary_postprocess"] = {"attribution": True, "linkify": True,
-                                  "preamble_guard": applied}
+    rec["summary_postprocess"] = pp
     with open(draft_path, encoding="utf-8") as f:
         draft_text = f.read()
     with open(review_path, encoding="utf-8") as f:
@@ -761,7 +791,8 @@ def process_item(cfg, state, num: int) -> None:
     ok1, _ = V.validate_review(review_text)
     checks["review_schema"] = ok1
     ok2, det2 = V.validate_summary(final_text, cfg["required_sections"],
-                                   bug=is_bug, bug_section=bug_section)
+                                   bug=is_bug, bug_section=bug_section,
+                                   allow_title=bool(title_ja))
     checks["summary_sections"] = {"ok": ok2, **det2}
     a_ok, a_det = V.validate_attribution(final_text, "summary")
     checks["attribution"] = {"ok": a_ok, **a_det}

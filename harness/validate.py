@@ -183,6 +183,76 @@ def linkify(text: str, owner: str, repo: str) -> str:
     return "```".join(parts)
 
 
+# --- 日本語タイトル（translated.md の先頭 H1）の取得と final.md への付与 ------
+_MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\([^)\s]+\)")
+
+
+def leading_h1(text: str) -> str | None:
+    """AI明示行と空行を飛ばした最初の行が H1（# ...）なら、その見出し文字列。
+
+    translated.md は「AI明示 → 空行 → # 日本語タイトル → 本文」の形。
+    先頭（AI明示・空行の直後）が H1 でなければ None（本文中の H1 は拾わない）。
+    リンク化された [#N](url) は表示用に #N へ戻す。
+    """
+    for line in text.splitlines():
+        if not line.strip() or _ATTR_GENERIC_RE.match(line):
+            continue
+        m = re.match(r"^#\s+(.+?)\s*$", line)
+        if not m:
+            return None
+        title = _MD_LINK_RE.sub(r"\1", m.group(1)).strip()
+        title = re.sub(r"\s+#+$", "", title).strip()  # 閉じ側の # を除く
+        return title or None
+    return None
+
+
+def strip_leading_title(body: str) -> tuple[str, str | None]:
+    """本文（AI明示除去後）の先頭が H1 なら取り除く。
+
+    戻り値: (除去後の本文, 除去した H1 の見出し文字列 or None)
+    """
+    lines = body.splitlines()
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        m = re.match(r"^#\s+(.+?)\s*$", line)
+        if not m:
+            return body, None
+        rest = "\n".join(lines[i + 1:]).strip("\n")
+        return rest + ("\n" if rest else ""), m.group(1)
+    return body, None
+
+
+def apply_title(body: str, title: str | None) -> tuple[str, str]:
+    """final.md 本文（AI明示除去後）の先頭に「# 日本語タイトル」をそろえる（冪等）。
+
+    - title あり・先頭 H1 なし        → 付与（"added"）
+    - title あり・先頭 H1 が同じ      → そのまま（"kept"）
+    - title あり・先頭 H1 が異なる    → translated.md 側に置き換え（"replaced"）
+    - title なし・先頭 H1 あり        → 除去（"removed"。従来の見出し前ガードと同じ結果）
+    - title なし・先頭 H1 なし        → 何もしない（"none"）
+    戻り値: (整形後本文, 上記の処理種別)
+    """
+    rest, existing = strip_leading_title(body)
+    return add_title(rest, title), title_action(existing, title)
+
+
+def title_action(existing: str | None, title: str | None) -> str:
+    """apply_title の処理種別（added／kept／replaced／removed／none）。"""
+    if not title:
+        return "removed" if existing is not None else "none"
+    if existing is None:
+        return "added"
+    return "kept" if existing.strip() == title else "replaced"
+
+
+def add_title(body: str, title: str | None) -> str:
+    """先頭 H1 を除去済みの本文に「# title + 空行」を前置する（title なしは素通し）。"""
+    if not title:
+        return body
+    return f"# {title}\n\n" + body.strip("\n") + "\n"
+
+
 # --- 検証3: 最初の見出しより前の混入を切り捨てるガード -----------------------
 def apply_preamble_guard(text: str) -> tuple[str, bool]:
     """要約本文の前に混入した作業メモ等を取り除く。
@@ -207,19 +277,26 @@ def apply_preamble_guard(text: str) -> tuple[str, bool]:
 # --- 検証2: 成果物が空でなく必須セクションがそろっていること -----------------
 def validate_summary(text: str, required_sections: list[str],
                      bug: bool = False,
-                     bug_section: str = "バグの発生タイミング"
+                     bug_section: str = "バグの発生タイミング",
+                     allow_title: bool = False
                      ) -> tuple[bool, dict]:
     """要約の構成検証（ガイドラインの構成に合わせたもの）。
 
     - AI明示行とコードフェンス内は構造判定から除く
     - 必須セクション（課題概要／原因／対応方針）が順序どおりに存在すること
-    - 先頭のタイトル行（H1）は付けない（Claude 側成果物の実形式）
+    - タイトル行（H1）は付けない（writer の draft はこの厳密さのまま）
+      allow_title=True（final.md の検証用）のときだけ、ハーネスが後処理で
+      付けた「先頭にちょうど1つの H1」を許容する。それ以外の位置の H1 や
+      2つ目以降の H1 は従来どおり不合格
     - バグ issue のときだけ、条件付きセクション（バグの発生タイミング）
       が必須になる。それ以外の issue では有無を問わない
     """
     body = strip_attributions(text)
     if not body.strip():
         return False, {"error": "成果物が空"}
+    title = None
+    if allow_title:
+        body, title = strip_leading_title(body)
     structural = _FENCE_RE.sub("", body)
     errors: list[str] = []
     has_h1 = bool(re.search(r"^#\s", structural, re.M))
@@ -247,6 +324,7 @@ def validate_summary(text: str, required_sections: list[str],
             f"バグ issue なのに条件付きセクション「{bug_section}」がない")
     return (not errors), {
         "missing_sections": missing, "has_h1": has_h1,
+        "title": title,
         "section_order_ok": order_ok, "bug": bug,
         "has_bug_section": has_bug_section, "errors": errors}
 
