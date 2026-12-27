@@ -72,6 +72,8 @@ python3 webui.py --port 8780   # ポートを変える場合。停止は Ctrl+C
 設計は `../docs/webui-design.md`。前提（`GITHUB_TOKEN`）、画面でできること、
 切り分けは `../docs/setup-guide.md` の「共通：Web UI」と切り分け表を参照。
 Web UI からの実行のハーネス出力は保存先直下の `webui-run.log` に追記されます。
+.md プレビュー内の PlantUML 図は、config.json の `plantuml_jar`（既定 null、相対パスは
+このフォルダ基準）を設定した場合のみ表示されます。jar の配置・前提は setup-guide の「共通：Web UI」参照。
 
 ## 取得工程（fetcher.py）
 
