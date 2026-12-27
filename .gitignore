@@ -47,6 +47,10 @@ stdout-*.jsonl
 # ---- ローカル設定の上書き ----
 config.local.json
 
+# ---- 外部バイナリ（各自で入手して配置する） ----
+# PlantUML の jar（約19MB。推奨配置 harness/plantuml.jar の誤コミット防止）
+plantuml*.jar
+
 # ---- 配布アーカイブ（リポジトリ自体が正本） ----
 *.zip
 
