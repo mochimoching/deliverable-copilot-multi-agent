@@ -10,6 +10,7 @@ Copilot マルチエージェント環境の実装一式です。セットアッ
 | `harness/` | ハーネスの実装（harness.py／fetcher.py／github_client.py／copilot_runner.py／validate.py／config.json／README／guidelines/）。外部プロジェクトに依存せず自己完結（取得の認証は環境変数 `GITHUB_TOKEN`）。GitHub からの取得→翻訳→計画→執筆→レビュー→修正→検証まで一気通貫。モデルは claude-sonnet-5.5 固定、予算ガード warn 300／stop 600 |
 | `docs/setup-guide.md` | **セットアップ手順**（事前確認→定義配置→VS Code試行→CLI導入→ハーネス配置→運用ルール→チェックリスト） |
 | `docs/harness-design.md` | ハーネス設計書（全12章・決定事項含む） |
+| `docs/webui-design.md` | 要約状況確認・実行指示 Web UI の設計案（2026-12-27。実装は未着手） |
 | `docs/ai-engineering-stages-report.pdf` | AIエンジニアリングの段階レポート（A4・11ページ） |
 | `outputs/run/` | 実行結果の保存先。既定では `outputs/run/{fetch.owner}/{fetch.repo}/{fetch.milestone}/{issue番号}/` に件ごとの成果物が入り、状態（state.json）と呼び出し記録（run-log.jsonl）は milestone フォルダ直下に置かれる。直下に平置きの要約 final 21件＋翻訳 translated 21件＋state.json は、2026-11-18 の本実行の成果物（履歴。21件すべて検証通過） |
 | `outputs/run-aligned/` | ガイドライン準拠版の再実行成果物（履歴。要約 final 18件＋翻訳 translated 18件＋state.json）。ガイドライン全文をプロンプトに埋め込み、構成は「課題概要／原因／対応方針」、AI明示・#参照リンク化つき。残り3件（#5566・#5598・#5599）は予算ガード停止とタイトル形式のため未完了 |
