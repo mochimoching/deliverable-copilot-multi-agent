@@ -55,6 +55,17 @@
   {
    "owner": "spring-projects",
    "repo": "spring-batch",
+   "milestone": "6.1.0-M1",
+   "state": "closed",
+   "exclude_issues": [
+    3757,
+    4169,
+    4804
+   ]
+  },
+  {
+   "owner": "spring-projects",
+   "repo": "spring-batch",
    "milestone": "6.1.0-RC1",
    "state": "closed",
    "exclude_issues": [
