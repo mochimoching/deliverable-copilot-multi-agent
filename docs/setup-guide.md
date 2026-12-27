@@ -14,13 +14,21 @@
 - `model`：実際に呼べることを確認したモデル名（例：`claude-sonnet-5.5`）
 - `copilot_bin`：既定 `copilot`（PATH 検索）。PATH になければ `~/.local/bin/copilot` も探す（Linux/macOS 向け）。どちらにもなければ実パスを書く
 - `input_base`：入力（原文＋差分）の置き場所。null なら自前取得して `inputs/` に保存。パス指定なら外部フォルダから読む
-- `fetch`：owner／repo／milestone／state／order（GitHub issue が題材の場合）。`exclude_issues` は実行対象から外す件
+- `targets`：要約する対象（GitHub リポジトリ＋milestone）の配列。各要素は `owner`／`repo`／`milestone`／`state`（必須）、`name`（省略可。省略時の表示名は `owner/repo@milestone`）、`exclude_issues`（省略可。その対象だけトップレベルの `exclude_issues` を置き換える）。先頭が既定の対象で、CLI は `--target <name>`、Web UI は画面上部のリストボックスで選ぶ。name の重複・必須項目の欠落・owner/repo/milestone が同じ対象の重複はエラー（起動時・実行時）
+```json
+"targets": [
+  {"owner": "spring-projects", "repo": "spring-batch", "milestone": "6.1.0-RC1", "state": "closed", "exclude_issues": [3757, 4169, 4804]},
+  {"name": "batch-6.0", "owner": "spring-projects", "repo": "spring-batch", "milestone": "6.0.0", "state": "closed"}
+]
+```
+- `fetch`：全対象に共通の取得設定（enabled／max_issues／max_comments／max_diff_size／order／issue_numbers）。`targets` が無い／空の場合だけ、従来どおり `fetch` の owner／repo／milestone／state が唯一の対象になる（後方互換）。トップレベルの `exclude_issues` は実行対象から外す件の共通指定
+- 取得入力の保存先は `harness/inputs/{owner}/{repo}/{milestone}/{state}/current/markdown/`（#49 で owner を追加。同名 repo の別 owner と衝突しないため）。旧レイアウト `inputs/{repo}/...` の取得済み入力は読まれないので**再取得が必要**（inputs/ は git 管理外。次回の通常実行・`--fetch-only`・Web UI の「issue を取得」で取り直される。成果物 outputs/run/ の場所は変わらず、完了済みの件は完了のまま）
 - `budget_warn_credits`／`budget_stop_credits`：目安は月枠の2割で警告、4割で停止（月枠1,500 の例：300／600）
 - `diff_max_chars`／`input_warn_chars`：題材の入力サイズに合わせる
 - `required_sections`／`summary_template_sections`：既定は課題概要／原因／対応方針。題材が変われば差し替える
 - `guidelines_dir`／`guideline_files`：既定は同梱の `guidelines`（相対指定、絶対パスも可）。実行時に全文をプロンプトへ渡す
 - `call_timeout_sec`／`format_retries`／`diff_change_warn_ratio`：通常は既定のまま
-- 保存先：既定はリポジトリルート基準 `outputs/run/{fetch.owner}/{fetch.repo}/{fetch.milestone}/{issue番号}/`（state.json と run-log.jsonl は milestone フォルダ直下）。fetch 設定が欠けていれば `harness/runs/` にフォールバック。`--runs-dir` で明示指定もできる
+- 保存先：既定はリポジトリルート基準 `outputs/run/{owner}/{repo}/{milestone}/{issue番号}/`（選択した対象の値。state.json と run-log.jsonl は milestone フォルダ直下で、予算ガードの累計も対象ごと）。対象の owner/repo/milestone が欠けていれば `harness/runs/` にフォールバック。`--runs-dir` で明示指定もできる
 - translator 工程（planner の前段）：全文翻訳。コードブロックの原文一致と見出し構造を機械検証する。翻訳だけ後から足す場合は `--backfill-translate`。翻訳不要な題材では工程と検証下限（`translation_min_ratio`）を調整する
 - AI明示と #参照のリンク化は、モデルに任せずハーネスの後処理で決定的に適用する。要約の構成は課題概要／原因／対応方針で、バグ issue のみ「バグの発生タイミング」が加わる
 - 別の定型作業に使う場合は、入力の組み立て部分だけ差し替える（進行・検証・予算ガードはそのまま）
@@ -88,13 +96,15 @@ python webui.py --port 8780  # ポートを変える場合
 ## 共通：Web UI（要約状況確認・実行指示）
 - 起動は各 OS 手順5。ブラウザで `http://127.0.0.1:8765/` を開く（ポートは `config.json` の `webui_port`、`--port` 指定時はその値。起動時に URL が表示される）。停止は起動したターミナルで Ctrl+C
 - 前提：実行指示から要約を回す場合は、取得用 `GITHUB_TOKEN` を起動するターミナルで設定しておく（Web UI が起動するハーネスに環境変数が引き継がれる）。一覧・成果物参照だけなら不要
+- 対象の選択：`targets` が2件以上あると、画面上部に「対象」リストボックスが出る。切り替えると一覧・累積 credits・最終更新チェック日時・取得・要約実行・成果物の別タブがその対象のものになる。選択はブラウザ（localStorage）に記憶され、次に開いたときに復元される（設定から消えた対象を記憶していた場合は先頭の対象に戻る）。実行中・取得中は切り替えできない（進捗表示には対象名が出る。実行中にページを開き直すと実行中の対象に合わせて表示する）。対象が1件だけのときはリストボックスを出さず、「対象:」の行だけを表示する
+- 取得入力の保存先変更（#49）：旧レイアウトの取得済み入力は読まれないため、更新後に一度「issue を取得」（または CLI の `--fetch-only`）で取り直す。完了済みの件は成果物から完了のまま表示される
 - ローカル限定：`127.0.0.1` にのみバインドし、他の PC からは開けない。認証は無いので外部公開しない
 - できること：issue 一覧と状態（完了／失敗／未要約／実行中、途中段階、verdict、消費 credits）の確認、状態での絞り込み
 - state.json（git 管理外）が無い環境（clone 直後など）でも、成果物フォルダに `final.md` がある件は「完了」（注記「成果物から判定」、verdict・credits は空欄）と表示され、選択できず、ハーネスも実行対象からスキップする。ただし state.json に失敗・途中段階の記録がある件はその記録を優先する（その final.md は検証を通っていないため）
 - できること：成果物（final.md／translated.md／review.json／plan.md／draft.md）を参照（表示方法は下記）
 - できること：未要約・失敗の件を選んで要約を実行。実行前に確認ダイアログで件数と概算 credits（予算ガード超過の警告つき）を確認し、「実行する」を押すまで何も起動しない。失敗件を含む場合は自動で `--reset-failed` 付きの再実行になる
 - 実行中は進捗（対象、完了した役割、今回の消費、経過時間）とログ末尾を表示する。同時に実行できるのは1つまで。予算ガード（warn／stop）はハーネス側で従来どおり効く
-- 「issue を取得」ボタン：確認ダイアログの後、`harness.py --fetch-only --check-updates` を起動し、対象 milestone の未取得 issue を取得する（取得済みは取り直さない。credits は消費しない。`GITHUB_TOKEN` が必要）。新規リポジトリでも Web UI だけで始められる。取得中は要約実行できず、要約実行中は取得できない。完了後は取得件数・エラーを表示し一覧を再読み込みする
+- 「issue を取得」ボタン：確認ダイアログの後、`harness.py --fetch-only --check-updates --target <選択中の対象>` を起動し、対象 milestone の未取得 issue を取得する（取得済みは取り直さない。credits は消費しない。`GITHUB_TOKEN` が必要）。新規リポジトリでも Web UI だけで始められる。取得中は要約実行できず、要約実行中は取得できない。完了後は取得件数・エラーを表示し一覧を再読み込みする
 - 更新マーク：取得時に完了済み件の GitHub 側の最終更新（updated_at）を確認し、手元の取得時点より新しい件に「更新あり」を付ける（結果は保存先の `stale.json`。次回の取得まで表示が残り、最終チェック日時は画面上部に出る。画面表示のたびには GitHub に問い合わせない）。ラベル変更やコメント追加でも更新扱いになる
 - 再実行：「更新あり」の件は選択でき、実行すると issue を再取得し、成果物を上書きして翻訳から再実行する（`--force-items`。未要約・失敗件と同時に選べる）。元の成果物は残らない（必要なら事前に退避する）。完了すると「更新あり」は消える
 - 制約：画面からのキャンセルは無い（止める場合はターミナル側でプロセスを止める）。ターミナルから直接起動したハーネスの「実行中」は検出できないので、同時に両方から実行しない

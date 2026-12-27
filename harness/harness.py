@@ -30,6 +30,13 @@ harness/runs/ にフォールバックする。--runs-dir の明示指定は上�
     python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
     python3 harness.py --fetch-only --check-updates  # 取得＋完了済み件の更新チェック
     python3 harness.py --force-items 5158  # 完了済みの件を再取得して最初から再実行
+    python3 harness.py --target spring-batch --status  # 対象を選んで実行（#49）
+
+対象（#49）：config の targets に複数の対象（owner/repo/milestone/state）を
+設定でき、--target <name> で選ぶ（省略時は先頭）。targets が無い／空なら
+従来どおり fetch の owner/repo/milestone/state が唯一の対象。対象の解決は
+targets.resolve_target に一本化し、以降の処理はすべて対象ごとの実効 config
+（fetch と exclude_issues を対象の値に差し替えたもの）で動く。
 """
 from __future__ import annotations
 
@@ -48,6 +55,7 @@ sys.path.insert(0, HERE)
 import validate as V  # noqa: E402
 import fetcher  # noqa: E402
 import stale as S  # noqa: E402
+import targets as T  # noqa: E402
 from copilot_runner import run_copilot  # noqa: E402
 
 REPO_ROOT = os.path.dirname(HERE)
@@ -74,6 +82,14 @@ def now_iso() -> str:
 def load_config() -> dict:
     with open(CONFIG_PATH, encoding="utf-8") as f:
         return json.load(f)
+
+
+def load_target_config(name: str | None = None) -> tuple[dict, dict]:
+    """config を読み、対象 name（None なら先頭）を (対象, 実効 config) で返す。
+
+    設定不備・存在しない対象は targets.TargetError。
+    """
+    return T.resolve_target(load_config(), name)
 
 
 def default_runs_dir(cfg: dict) -> str:
@@ -999,7 +1015,8 @@ def run_fetch_only(cfg, args) -> int:
     numbers = ([int(x) for x in args.fetch_numbers.split(",")]
                if args.fetch_numbers else None)
     summary = {"ok": False, "targets": 0, "fetched": [], "skipped": 0,
-               "errors": [], "error": None, "update_check": None}
+               "errors": [], "error": None, "update_check": None,
+               "target": (cfg.get("target") or {}).get("name")}
     if args.check_updates and numbers:
         msg = "--check-updates は --fetch-numbers と同時に使えません（一覧取得が必要なため）"
         print(msg)
@@ -1280,8 +1297,8 @@ def main() -> int:
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--runs-dir", type=str, default=None,
                     help="保存先の明示指定（ハーネスフォルダ基準。既定は "
-                         "outputs/run/{fetch.owner}/{fetch.repo}/"
-                         "{fetch.milestone}/）")
+                         "outputs/run/{owner}/{repo}/{milestone}/。"
+                         "owner 等は選択した対象の値）")
     ap.add_argument("--fetch-only", action="store_true",
                     help="GitHub からの取得だけを行って終了する")
     ap.add_argument("--force-fetch", action="store_true",
@@ -1298,9 +1315,17 @@ def main() -> int:
     ap.add_argument("--force-items", type=str, default=None,
                     help="指定した件（完了済みを含む）を再取得し、状態を初期化して"
                          "翻訳から再実行する（成果物は上書き。カンマ区切り）")
+    ap.add_argument("--target", type=str, default=None,
+                    help="対象の name（config の targets。省略時は先頭の対象）")
     args = ap.parse_args()
 
-    cfg = load_config()
+    try:
+        target, cfg = load_target_config(args.target)
+    except T.TargetError as e:
+        print(f"対象を解決できません: {e}")
+        return 2
+    print(f"対象: {target['name']} ({target['owner']}/{target['repo']} "
+          f"milestone={target['milestone']} state={target['state']})")
     cfg["copilot_bin"] = resolve_copilot_bin(cfg)
     if args.runs_dir:
         RUNS_DIR = os.path.join(HERE, args.runs_dir)

@@ -30,6 +30,13 @@ SVG 化し、img の data URI として表示する。未設定時はコード�
 だけ（ページ表示のたびに GitHub API は呼ばない）。「更新あり」の完了済み件は
 要約実行で選べ、選んだ件は --force-items（再取得して翻訳から再実行）になる。
 
+#49：複数対象。config.json の targets（無ければ fetch の1件）から対象を選ぶ。
+対象の解決は targets.py に一本化し、各 API は対象ごとの実効 config で動く。
+対象の指定はクエリ文字列 target=<name>（GET /api/issues、artifact API、
+GET /artifact、POST /api/run、POST /api/fetch で共通）。未指定は先頭の
+対象（後方互換）、不正（存在しない・空・複数指定）は 400。対象一覧は
+GET /api/targets。子プロセスには --target <name> を渡す。
+
 検証用の差し替え口：環境変数 WEBUI_HARNESS_SCRIPT に Python スクリプトの
 パスを指定して起動すると、harness.py の代わりにそのスクリプトを同じ引数で
 起動する（モック検証用。未設定時は通常どおり harness.py）。取得も同じ
@@ -60,6 +67,7 @@ import fetcher  # noqa: E402
 import github_client  # noqa: E402
 import harness as H  # noqa: E402
 import stale as S  # noqa: E402
+import targets as T  # noqa: E402
 
 DEFAULT_PORT = 8765
 ARTIFACT_NAMES = ("final.md", "translated.md", "plan.md",
@@ -150,6 +158,42 @@ PLANTUML_ENV_KEEP = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class TargetRequestError(Exception):
+    """リクエストの対象指定の不備（400）または config の対象設定の不備（500）。"""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def resolve_request_target(params: dict) -> tuple[dict, dict, list[dict]]:
+    """クエリ（parse_qs(keep_blank_values=True) の結果）の target から対象を解決する。
+
+    戻り値: (対象, 実効 config, 全対象の一覧)。target 未指定は先頭の対象。
+    指定が空・複数・設定に無い場合は 400、config の targets 自体の不備は 500。
+    """
+    values = params.get("target")
+    name = None
+    if values is not None:
+        if len(values) != 1 or not values[0].strip():
+            raise TargetRequestError(400, "target は対象の name を1つ指定してください")
+        name = values[0]
+    cfg = H.load_config()
+    try:
+        all_targets = T.list_targets(cfg)
+    except T.TargetError as e:
+        raise TargetRequestError(500, f"config.json の対象設定が不正です: {e}")
+    if name is None:
+        target = all_targets[0]
+    else:
+        found = [t for t in all_targets if t["name"] == name]
+        if not found:
+            raise TargetRequestError(400, f"対象「{name}」は設定にありません")
+        target = found[0]
+    return target, T.effective_config(cfg, target), all_targets
 
 
 class ArtifactError(Exception):
@@ -485,9 +529,11 @@ def collect_payload(cfg: dict) -> dict:
     fetch = cfg.get("fetch") or {}
     return {
         "target": {
+            "name": (cfg.get("target") or {}).get("name"),
             "owner": fetch.get("owner"),
             "repo": fetch.get("repo"),
             "milestone": fetch.get("milestone"),
+            "state": fetch.get("state"),
         },
         "total_credits": round(total_credits, 4),
         "budget_warn_credits": cfg.get("budget_warn_credits"),
@@ -717,25 +763,30 @@ class RunManager:
             reset_failed = any(by_num[n]["status"] == "failed" for n in numbers)
             estimate = estimate_credits(payload["estimate"], len(numbers))
 
+            target_name = (cfg.get("target") or {}).get("name")
             cmd = [sys.executable, self.script,
                    "--items", ",".join(str(n) for n in numbers)]
             if reset_failed:
                 cmd.append("--reset-failed")
             if force:
                 cmd += ["--force-items", ",".join(str(n) for n in force)]
-            header = (f"webui run start {{started_at}} items="
+            if target_name:
+                cmd += ["--target", target_name]
+            header = (f"webui run start {{started_at}} target={_fmt_braces(target_name)} items="
                       f"{','.join(str(n) for n in numbers)}"
                       f"{' --reset-failed' if reset_failed else ''}"
                       + (f" --force-items {','.join(str(n) for n in force)}"
                          if force else ""))
             info = self._launch(cfg, cmd, header, {
                 "kind": "run",
+                "target": target_name,
                 "items": numbers,
                 "reset_failed": reset_failed,
                 "force_items": force,
                 "estimate_credits": estimate,
             })
-            return {"started": True, "kind": "run", "items": numbers,
+            return {"started": True, "kind": "run", "target": target_name,
+                    "items": numbers,
                     "reset_failed": reset_failed,
                     "force_items": force,
                     "estimate_credits": estimate,
@@ -752,18 +803,26 @@ class RunManager:
             if not github_auth_available():
                 raise RunError(400, "GITHUB_TOKEN が未設定です。Web UI を起動するターミナルで"
                                     "環境変数 GITHUB_TOKEN を設定してから起動し直してください")
+            target_name = (cfg.get("target") or {}).get("name")
             cmd = [sys.executable, self.script, "--fetch-only", "--check-updates"]
+            if target_name:
+                cmd += ["--target", target_name]
             info = self._launch(cfg, cmd,
-                                "webui fetch start {started_at} --fetch-only --check-updates",
-                                {"kind": "fetch", "items": [], "reset_failed": False,
+                                "webui fetch start {started_at} target="
+                                + _fmt_braces(target_name)
+                                + " --fetch-only --check-updates",
+                                {"kind": "fetch", "target": target_name, "items": [],
+                                 "reset_failed": False,
                                  "force_items": [], "estimate_credits": 0.0})
-            return {"started": True, "kind": "fetch",
+            return {"started": True, "kind": "fetch", "target": target_name,
                     "started_at": info["started_at"]}
 
     def _busy_message(self) -> str:
+        name = self.info.get("target") if self.info else None
+        suffix = f"（対象: {name}）" if name else ""
         if self.info and self.info.get("kind") == "fetch":
-            return "取得中です。完了してから再度実行してください"
-        return "実行中です。完了してから再度実行してください"
+            return "取得中です" + suffix + "。完了してから再度実行してください"
+        return "実行中です" + suffix + "。完了してから再度実行してください"
 
     def _launch(self, cfg: dict, cmd: list[str], header: str, extra: dict) -> dict:
         """子プロセスを起動して self.info を設定する（self.lock 保持中に呼ぶ）。"""
@@ -841,6 +900,9 @@ class RunManager:
             info = dict(self.info) if self._active() else None
         if info is None or info.get("kind") == "fetch":
             return
+        # 実行中の対象と別の対象の一覧には重ねない（#49）
+        if info.get("target") != (payload.get("target") or {}).get("name"):
+            return
         current, processed, _ = self._progress(info)
         targets = set(info["items"])
         forced = set(info.get("force_items") or [])
@@ -861,7 +923,8 @@ class RunManager:
     def status(self) -> dict:
         with self.lock:
             info = dict(self.info) if self.info is not None else None
-        base = {"harness_override": self.overridden}
+        base = {"harness_override": self.overridden,
+                "target": info.get("target") if info else None}
         if info is None:
             base.update({"running": False, "result": "idle", "items": [],
                          "started_at": None, "finished_at": None,
@@ -966,6 +1029,11 @@ class RunManager:
         return base
 
 
+def _fmt_braces(text) -> str:
+    """str.format に渡すヘッダ文字列に埋め込む値の { } を逃がす。"""
+    return str(text).replace("{", "{{").replace("}", "}}")
+
+
 RUNS: RunManager | None = None
 
 
@@ -978,6 +1046,9 @@ INDEX_HTML = """<!DOCTYPE html>
 <style>
 body { font-family: sans-serif; margin: 1.5em; color: #222; }
 header p { margin: 0.2em 0; color: #555; }
+.target-bar { margin: 0.2em 0 0.4em; }
+.target-bar[hidden] { display: none; }
+.target-bar select { font-size: 1em; padding: 0.2em 0.4em; max-width: 40em; }
 .filters button { margin-right: 0.4em; padding: 0.3em 0.9em; cursor: pointer; }
 .filters button.active { font-weight: bold; }
 table { border-collapse: collapse; margin-top: 1em; width: 100%; }
@@ -1034,6 +1105,11 @@ a.issue-link { color: #0b57d0; }
 <body>
 <header>
 <h1>issue 要約状況</h1>
+<div class="target-bar" id="target-bar" hidden>
+<label for="target-select">対象：</label>
+<select id="target-select"></select>
+<span class="sub" id="target-lock-note"></span>
+</div>
 <p id="target"></p>
 <p id="credits"></p>
 <p id="update-check"></p>
@@ -1104,6 +1180,73 @@ let pollTimer = null;
 let loadSeq = 0;
 let confirmAction = null;
 let fetchAvailable = true;
+// 対象（#49）。currentTarget は選択中の name、targetList は設定済みの対象
+const TARGET_KEY = "webui.target";
+let currentTarget = null;
+let targetList = [];
+let followedRun = false;
+// API の URL に対象指定を付ける（未確定のときは付けない＝サーバ側で先頭の対象）
+function withTarget(url) {
+  if (currentTarget == null) return url;
+  return url + (url.indexOf("?") < 0 ? "?" : "&") +
+         "target=" + encodeURIComponent(currentTarget);
+}
+function targetNames() { return targetList.map(function (t) { return t.name; }); }
+function renderTargetSelect() {
+  const bar = document.getElementById("target-bar");
+  const sel = document.getElementById("target-select");
+  // 対象が1件だけのときはリストボックスを出さない（下の「対象:」行で分かるため）
+  bar.hidden = targetList.length <= 1;
+  const names = targetNames();
+  const current = Array.from(sel.options).map(function (o) { return o.value; });
+  if (current.join("\\n") !== names.join("\\n")) {
+    sel.innerHTML = "";
+    for (const t of targetList) {
+      const o = document.createElement("option");
+      o.value = t.name;
+      o.textContent = t.name;
+      sel.appendChild(o);
+    }
+  }
+  if (currentTarget != null) sel.value = currentTarget;
+  sel.disabled = runActive;
+  document.getElementById("target-lock-note").textContent =
+    runActive ? "（実行中・取得中は切り替えできません）" : "";
+}
+function rememberTarget() {
+  try { localStorage.setItem(TARGET_KEY, currentTarget); } catch (e) {}
+}
+// 設定済みの対象を読み、記憶した対象を復元する（設定から消えていれば先頭）
+async function loadTargets() {
+  const res = await fetch("/api/targets");
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  applyTargetList(data.targets || []);
+}
+function applyTargetList(list) {
+  targetList = list;
+  const names = targetNames();
+  if (currentTarget == null) {
+    let saved = null;
+    try { saved = localStorage.getItem(TARGET_KEY); } catch (e) {}
+    currentTarget = saved;
+  }
+  if (names.indexOf(currentTarget) < 0) {
+    currentTarget = names.length ? names[0] : null;
+    if (currentTarget != null) rememberTarget();
+    selected.clear();
+  }
+  renderTargetSelect();
+}
+function switchTarget(name) {
+  if (runActive || name === currentTarget) { renderTargetSelect(); return; }
+  currentTarget = name;
+  rememberTarget();
+  selected.clear();
+  allIssues = [];
+  render();
+  tick();
+}
 // 更新ありの完了済み件（選ぶと再取得して最初から再実行）
 function isRerun(issue) {
   return issue.status === "done" && issue.stale === true;
@@ -1126,6 +1269,7 @@ function updateSelectionInfo() {
   btn.disabled = runActive || n === 0;
   document.getElementById("select-all").disabled = runActive;
   document.getElementById("fetch-btn").disabled = runActive || !fetchAvailable;
+  renderTargetSelect();
 }
 function fmtElapsed(sec) {
   if (sec == null) return "";
@@ -1188,8 +1332,9 @@ function render() {
       if (!arts[name]) continue;
       // 別タブの表示ページ（GET /artifact?num=&name=）を開く
       const a = document.createElement("a");
-      a.href = "/artifact?num=" + encodeURIComponent(issue.number) +
-               "&name=" + encodeURIComponent(name);
+      // 対象も引き継ぐ（#49）
+      a.href = withTarget("/artifact?num=" + encodeURIComponent(issue.number) +
+                          "&name=" + encodeURIComponent(name));
       a.target = "_blank";
       a.rel = "noopener";
       a.textContent = name;
@@ -1224,16 +1369,28 @@ function linkTo(url, innerHtml) {
 }
 async function load() {
   const seq = ++loadSeq;
-  const res = await fetch("/api/issues");
+  const requested = currentTarget;
+  const res = await fetch(withTarget("/api/issues"));
   const data = await res.json();
   if (seq !== loadSeq) return;  // 後から始まった読み込みを優先する
   if (!res.ok) {
+    if (res.status === 400 && data.code === "target") {
+      // 選択中の対象が設定から消えた：対象一覧を読み直して先頭に戻す
+      currentTarget = null;
+      try { localStorage.removeItem(TARGET_KEY); } catch (e) {}
+      await loadTargets();
+      if (currentTarget != null && currentTarget !== requested) return load();
+    }
     document.getElementById("warnings").textContent = data.error || ("HTTP " + res.status);
     return;
   }
+  if (Array.isArray(data.targets)) applyTargetList(data.targets);
+  if (currentTarget !== requested) return load();  // 設定変更で対象が変わった
   const t = data.target || {};
   document.getElementById("target").textContent =
-    "対象: " + [t.owner, t.repo, t.milestone].filter(Boolean).join(" / ");
+    "対象: " + (t.name ? t.name + "（" : "") +
+    [t.owner, t.repo, t.milestone, t.state].filter(Boolean).join(" / ") +
+    (t.name ? "）" : "");
   document.getElementById("credits").textContent =
     "累積 credits: " + data.total_credits.toFixed(2) +
     "（warn " + data.budget_warn_credits +
@@ -1298,6 +1455,7 @@ document.getElementById("run-btn").addEventListener("click", function () {
   });
   const body = document.getElementById("confirm-body");
   body.innerHTML = "";
+  addLine(body, "対象: " + currentTarget);
   addLine(body, "選択 " + picks.length + " 件: " +
           picks.map(function (i) { return "#" + i.number; }).join(", "));
   addLine(body, "概算 約 " + est.toFixed(1) + " credits（目安。1件あたり " +
@@ -1332,6 +1490,7 @@ document.getElementById("fetch-btn").addEventListener("click", function () {
   if (runActive) return;
   const body = document.getElementById("confirm-body");
   body.innerHTML = "";
+  addLine(body, "対象: " + currentTarget);
   addLine(body, "GitHub から対象 milestone の issue 一覧を取得し、未取得の issue を保存します" +
           "（取得済みの issue は取り直しません）。");
   addLine(body, "あわせて、完了済みの件について GitHub 側の更新をチェックし、" +
@@ -1366,7 +1525,7 @@ async function startFetch() {
   errBox.textContent = "";
   document.getElementById("fetch-btn").disabled = true;
   try {
-    const res = await fetch("/api/fetch", {
+    const res = await fetch(withTarget("/api/fetch"), {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-WebUI-Token": RUN_TOKEN},
       body: "{}"
@@ -1391,7 +1550,7 @@ async function startRun() {
   const rerunStale = picks.some(isRerun);
   document.getElementById("run-btn").disabled = true;
   try {
-    const res = await fetch("/api/run", {
+    const res = await fetch(withTarget("/api/run"), {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-WebUI-Token": RUN_TOKEN},
       body: JSON.stringify({items: items, reset_failed: resetFailed,
@@ -1415,7 +1574,7 @@ function renderFetch(st) {
   if (st.result === "running") head = "取得中（GitHub から issue を取得・更新チェック）";
   else if (st.result === "success") head = "取得完了（終了コード " + st.exit_code + "）";
   else head = "取得失敗（終了コード " + st.exit_code + "）— " + (st.message || "");
-  document.getElementById("run-headline").textContent = head;
+  document.getElementById("run-headline").textContent = targetPrefix(st) + head;
   const detail = document.getElementById("run-detail");
   detail.innerHTML = "";
   const r = st.fetch_result;
@@ -1443,10 +1602,25 @@ function renderFetch(st) {
     else if (uc.warning) addLine(detail, "警告：" + uc.warning, "warn");
   }
 }
+// 進捗表示の先頭に対象名を出す（#49）
+function targetPrefix(st) {
+  return st.target ? "［対象 " + st.target + "］" : "";
+}
 function renderRun(st) {
   const panel = document.getElementById("run-panel");
   document.getElementById("mock-banner").hidden = !st.harness_override;
+  // ページを開いた時点で実行中なら、その対象の一覧に合わせる（切り替えは実行中ロック）
+  if (!followedRun) {
+    followedRun = true;
+    if (st.running && st.target && st.target !== currentTarget &&
+        targetNames().indexOf(st.target) >= 0) {
+      currentTarget = st.target;
+      rememberTarget();
+      selected.clear();
+    }
+  }
   runActive = !!st.running;
+  renderTargetSelect();
   if (st.result === "idle") { panel.hidden = true; return; }
   panel.hidden = false;
   panel.className = st.result === "running" ? "" : st.result;
@@ -1460,7 +1634,7 @@ function renderRun(st) {
   else if (st.result === "success")
     head = "完了：" + items + "（終了コード " + st.exit_code + "）";
   else head = "異常終了：" + items + "（終了コード " + st.exit_code + "）— " + st.message;
-  document.getElementById("run-headline").textContent = head;
+  document.getElementById("run-headline").textContent = targetPrefix(st) + head;
   const parts = [];
   if (st.current_item != null) {
     let cur = (st.running ? "現在の対象 #" : "最後の対象 #") + st.current_item;
@@ -1508,7 +1682,17 @@ document.getElementById("filters").addEventListener("click", function (e) {
   render();
 });
 document.getElementById("reload").addEventListener("click", tick);
-tick();
+document.getElementById("target-select").addEventListener("change", function (e) {
+  switchTarget(e.target.value);
+});
+(async function init() {
+  try {
+    await loadTargets();
+  } catch (e) {
+    document.getElementById("warnings").textContent = "対象一覧の取得に失敗しました（" + e + "）";
+  }
+  tick();
+})();
 </script>
 </body>
 </html>
@@ -1785,7 +1969,8 @@ __VENDOR_SCRIPTS__<script nonce="__NONCE__">
 
 def render_artifact_page(number: int | None, name: str | None,
                          text: str | None, error: str | None,
-                         plantuml_enabled: bool = False) -> tuple[str, str]:
+                         plantuml_enabled: bool = False,
+                         target_name: str | None = None) -> tuple[str, str]:
     """別タブ表示ページの HTML と、その CSP 用 nonce を返す。
 
     .md のときだけ、テキスト／プレビュー切替と同梱ライブラリの読み込みを
@@ -1796,6 +1981,8 @@ def render_artifact_page(number: int | None, name: str | None,
         label = f"#{number} {name}"
     else:
         label = "成果物"
+    if target_name:
+        label += f"（{target_name}）"
     if error is None:
         is_md = bool(name and name.endswith(".md"))
         page_config = {"markdown": is_md,
@@ -1867,15 +2054,34 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/run/status":
             self._send_json(200, RUNS.status())
             return
+        if parsed.path == "/api/targets":
+            try:
+                all_targets = T.list_targets(H.load_config())
+            except T.TargetError as e:
+                self._send_json(500, {"error": f"config.json の対象設定が不正です: {e}"})
+                return
+            except Exception as e:
+                self._send_json(500, {"error": f"対象一覧の取得に失敗しました: {e}"})
+                return
+            self._send_json(200, {
+                "targets": [T.public_info(t) for t in all_targets],
+                "default": all_targets[0]["name"]})
+            return
         if parsed.path == "/api/issues":
-            params = parse_qs(parsed.query)
+            params = parse_qs(parsed.query, keep_blank_values=True)
             status_filter = (params.get("status") or [None])[0]
             if status_filter is not None and status_filter not in STATUS_LABELS:
                 self._send_json(400, {
                     "error": "status は done / failed / pending / running のいずれかです"})
                 return
             try:
-                payload = collect_payload(H.load_config())
+                _target, cfg, all_targets = resolve_request_target(params)
+            except TargetRequestError as e:
+                self._send_target_error(e)
+                return
+            try:
+                payload = collect_payload(cfg)
+                payload["targets"] = [T.public_info(t) for t in all_targets]
                 RUNS.overlay(payload)
             except Exception as e:
                 self._send_json(500, {"error": f"一覧の取得に失敗しました: {e}"})
@@ -1897,6 +2103,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"error": "not found"})
 
+    def _send_target_error(self, e: TargetRequestError) -> None:
+        # 画面側が「設定から消えた対象」を見分けられるよう code を付ける
+        self._send_json(e.code, {"error": e.message,
+                                 "code": "target" if e.code == 400 else "config"})
+
     def _get_vendor(self, url_path: str) -> None:
         """同梱ライブラリ（許可リストの2ファイルのみ）を配信する。"""
         data = read_vendor(url_path)
@@ -1913,7 +2124,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_artifact_page(self, code: int, number: int | None,
                             name: str | None, text: str | None = None,
-                            error: str | None = None) -> None:
+                            error: str | None = None,
+                            target_name: str | None = None) -> None:
         plantuml_enabled = False
         if error is None:
             try:
@@ -1921,7 +2133,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 plantuml_enabled = False
         page, nonce = render_artifact_page(number, name, text, error,
-                                           plantuml_enabled)
+                                           plantuml_enabled, target_name)
         body = page.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1963,23 +2175,37 @@ class Handler(BaseHTTPRequestHandler):
         # 見出しに出す名前は許可リスト内のものだけ（入力文字列をそのまま出さない）
         shown = name if name in ARTIFACT_NAMES else None
         try:
-            text = read_artifact(H.load_config(), number, name)
-        except ArtifactError as e:
+            target, cfg, _all = resolve_request_target(params)
+        except TargetRequestError as e:
             self._send_artifact_page(e.code, number, shown, error=e.message)
+            return
+        tname = target["name"]
+        try:
+            text = read_artifact(cfg, number, name)
+        except ArtifactError as e:
+            self._send_artifact_page(e.code, number, shown, error=e.message,
+                                     target_name=tname)
             return
         except Exception as e:
             self._send_artifact_page(500, number, shown,
-                                     error=f"成果物の取得に失敗しました: {e}")
+                                     error=f"成果物の取得に失敗しました: {e}",
+                                     target_name=tname)
             return
-        self._send_artifact_page(200, number, shown, text=text)
+        self._send_artifact_page(200, number, shown, text=text, target_name=tname)
 
     def _get_artifact(self, number: int, query: str) -> None:
-        names = parse_qs(query, keep_blank_values=True).get("name") or []
+        params = parse_qs(query, keep_blank_values=True)
+        names = params.get("name") or []
         if len(names) != 1:
             self._send_json(400, {"error": "name を1つ指定してください"})
             return
         try:
-            text = read_artifact(H.load_config(), number, names[0])
+            _target, cfg, _all = resolve_request_target(params)
+        except TargetRequestError as e:
+            self._send_target_error(e)
+            return
+        try:
+            text = read_artifact(cfg, number, names[0])
         except ArtifactError as e:
             self._send_json(e.code, {"error": e.message})
             return
@@ -2000,7 +2226,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_allowed():
             self._send_json(403, {"error": "Host ヘッダが許可されていません"})
             return
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path not in ("/api/run", "/api/fetch", "/api/plantuml"):
             self._send_json(404, {"error": "not found"})
             return
@@ -2026,11 +2253,17 @@ class Handler(BaseHTTPRequestHandler):
             self._post_plantuml(body)
             return
         try:
+            _target, cfg, _all = resolve_request_target(
+                parse_qs(parsed.query, keep_blank_values=True))
+        except TargetRequestError as e:
+            self._send_target_error(e)
+            return
+        try:
             if path == "/api/fetch":
                 # 本文は使わない（空、または {} を想定）
-                result = RUNS.start_fetch(H.load_config())
+                result = RUNS.start_fetch(cfg)
             else:
-                result = RUNS.start(H.load_config(), body)
+                result = RUNS.start(cfg, body)
         except RunError as e:
             self._send_json(e.code, {"error": e.message})
             return
@@ -2117,6 +2350,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"注意：{HARNESS_OVERRIDE_ENV} が指定されています。実行指示では "
               f"harness.py の代わりに {script} を起動します（検証用）。", flush=True)
     cfg = H.load_config()
+    try:
+        all_targets = T.list_targets(cfg)
+    except T.TargetError as e:
+        print(f"config.json の対象設定が不正です: {e}")
+        return 1
+    print("対象: " + ", ".join(t["name"] for t in all_targets)
+          + f"（{len(all_targets)} 件。既定は先頭）", flush=True)
     port = resolve_port(cfg, args.port)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
