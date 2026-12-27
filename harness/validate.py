@@ -98,6 +98,11 @@ _ATTR_DATETIME_STRICT = _ATTR_DATE + r"(?: \d{2}:\d{2}:\d{2})?"
 _ATTR_GENERIC_RE = re.compile(
     r"^\s*\*（?このドキュメントは生成AI\(.+\)によって"
     + _ATTR_DATETIME_LOOSE + r"に生成されました）?。?\*?\s*$")
+# 生成主体（「生成AI(...)」の括弧の中）。サービス名つきの新形式
+# （GitHub Copilot / ...、Claude Code / ...）と、サービス名の無い旧形式の
+# どちらも .+ で受理する（除去・様式検証とも）。サービスの判定は
+# attribution_service で行う。
+_ATTR_WHO_RE = re.compile(r"このドキュメントは生成AI\((.+)\)によって")
 _ATTR_STYLE_RES = {
     "translation": re.compile(
         r"^\*（このドキュメントは生成AI\(.+\)によって"
@@ -118,24 +123,54 @@ def pretty_model(model: str) -> str:
     return f"{name} {'.'.join(nums)}" if nums else name
 
 
-def attribution_model_display(model: str) -> str:
-    """AI明示に書く生成主体。Copilot 側の実態（GitHub Copilot＋モデル名）。"""
-    return f"GitHub Copilot / {pretty_model(model)}"
+# AI明示に書くサービス名（#51）。backend → 表示名
+ATTRIBUTION_SERVICES = {"copilot": "GitHub Copilot", "claude": "Claude Code"}
 
 
-def attribution_line(model: str, style: str, now) -> str:
+def attribution_model_display(model: str | None, backend: str = "copilot") -> str:
+    """AI明示に書く生成主体（サービス名＋モデル名）。
+
+    copilot: 「GitHub Copilot / Claude Sonnet 5.5」
+    claude:  「Claude Code / Claude Sonnet 5.5」（モデル名が分からない場合は
+             「Claude Code」のみ）
+    """
+    service = ATTRIBUTION_SERVICES.get(backend, ATTRIBUTION_SERVICES["copilot"])
+    if not model:
+        return service
+    return f"{service} / {pretty_model(model)}"
+
+
+def attribution_service(line: str) -> str | None:
+    """AI明示行の生成主体から backend を判定する。
+
+    「GitHub Copilot / ...」→ copilot、「Claude Code」「Claude Code / ...」→ claude、
+    それ以外（旧形式の「生成AI(Claude Sonnet 5.5)」等）→ None。
+    """
+    m = _ATTR_WHO_RE.search(line)
+    if not m:
+        return None
+    who = m.group(1)
+    for backend, service in ATTRIBUTION_SERVICES.items():
+        if who == service or who.startswith(service + " / "):
+            return backend
+    return None
+
+
+def attribution_line(model: str | None, style: str, now,
+                     backend: str = "copilot") -> str:
     """ガイドライン指定形式の AI明示行を1行作る。
 
     style="translation": *（このドキュメントは生成AI(...)によって...）*
     style="summary":     *このドキュメントは生成AI(...)によって...。*
     （様式の違いは Claude 側成果物の実形式に合わせたもの）
+    生成主体は backend に合わせる（#51。attribution_model_display 参照）。
 
     now は生成日時（datetime。呼び出し側でローカル時刻の datetime.now() を
     渡す）。日付は従来どおりゼロ埋めなし、時刻はゼロ埋め2桁ずつで
     「2026年12月27日 18:54:00に生成されました」の形にする（#41）。
     ガイドライン記載の形式（日付のみ）より時刻の分だけ詳しい。
     """
-    base = (f"このドキュメントは生成AI({attribution_model_display(model)})"
+    base = (f"このドキュメントは生成AI({attribution_model_display(model, backend)})"
             f"によって{now.year}年{now.month}月{now.day}日 "
             f"{now.hour:02d}:{now.minute:02d}:{now.second:02d}に生成されました")
     if style == "translation":
@@ -154,8 +189,14 @@ def strip_attributions(text: str) -> str:
     return "\n".join(lines).strip("\n") + ("\n" if lines else "")
 
 
-def validate_attribution(text: str, style: str) -> tuple[bool, dict]:
-    """AI明示が「冒頭にちょうど1つ」あることを確認する。"""
+def validate_attribution(text: str, style: str,
+                         backend: str | None = None) -> tuple[bool, dict]:
+    """AI明示が「冒頭にちょうど1つ」あることを確認する。
+
+    backend を指定した場合は、生成主体がそのサービス（「GitHub Copilot / ...」
+    または「Claude Code ...」）であることも確認する（#51。実行したサービスと
+    違う明示が付くのを防ぐ）。未指定なら生成主体は問わない（旧形式も受理）。
+    """
     lines = text.splitlines()
     hits = [i for i, ln in enumerate(lines) if _ATTR_GENERIC_RE.match(ln)]
     details = {"attribution_count": len(hits), "style": style}
@@ -169,6 +210,11 @@ def validate_attribution(text: str, style: str) -> tuple[bool, dict]:
         details["error"] = f"AI明示の形式が {style} 様式に合わない"
         return False, details
     details["line"] = lines[0]
+    details["service"] = attribution_service(lines[0])
+    if backend is not None and details["service"] != backend:
+        details["error"] = (f"AI明示の生成主体が実行サービス（{backend}）と"
+                            "合わない")
+        return False, details
     return True, details
 
 
