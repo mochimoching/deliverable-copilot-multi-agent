@@ -384,19 +384,25 @@ def collect_payload(cfg: dict) -> dict:
         discovered = set()
         warnings.append(f"取得済み入力の走査に失敗しました: {e}")
 
+    # state.json が使えない場合の表示方針（#47）。final.md がある件は成果物から
+    # 完了と判定するため、「全件未要約」ではない
+    no_state_note = ("final.md がある件は成果物から「完了」と判定し（verdict・"
+                     "消費 credits は不明のため空欄）、それ以外は「未要約」として"
+                     "表示しています。")
     state_items: dict = {}
     if not os.path.isfile(state_path):
-        warnings.append("state.json がありません。全件「未要約」として表示しています。")
+        warnings.append("state.json がありません（git 管理外のため、clone した環境"
+                        "では作られていません）。" + no_state_note)
     else:
         try:
             with open(state_path, encoding="utf-8") as f:
                 state = json.load(f)
-            if isinstance(state.get("items"), dict):
+            if isinstance(state, dict) and isinstance(state.get("items"), dict):
                 state_items = state["items"]
             else:
-                warnings.append("state.json の形式が想定と違います。全件「未要約」として表示しています。")
-        except (OSError, json.JSONDecodeError) as e:
-            warnings.append(f"state.json を読めませんでした（{e}）。全件「未要約」として表示しています。")
+                warnings.append("state.json の形式が想定と違います。" + no_state_note)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            warnings.append(f"state.json を読めませんでした（{e}）。" + no_state_note)
 
     artifact_nums: set[int] = set()
     if os.path.isdir(runs_dir):
@@ -433,14 +439,20 @@ def collect_payload(cfg: dict) -> dict:
     for num in numbers:
         rec = state_items.get(str(num)) or {}
         raw_status = rec.get("status") if isinstance(rec, dict) else None
-        if raw_status == "done":
-            status = "done"
-        elif raw_status == "failed":
-            status = "failed"
-        else:
-            status = "pending"
-        stage = STAGE_LABELS.get(raw_status) if status == "pending" else None
         workdir = os.path.join(runs_dir, str(num))
+        final_exists = H.has_final(runs_dir, num)
+        # 判定の優先順位は harness.judge_status を参照（ハーネスの対象選定と共通）
+        status, done_source = H.judge_status(rec, final_exists)
+        stage = STAGE_LABELS.get(raw_status) if status == "pending" else None
+        if status == "done" and done_source == "artifact":
+            # 成果物から判定した完了は、verdict・credits を推測しない
+            rec = {}
+            status_note = ("state.json に完了の記録が無いため、成果物（final.md）の"
+                           "存在から完了と判定しています")
+        elif final_exists and status != "done":
+            status_note = "final.md あり（検証を通っていない版）"
+        else:
+            status_note = None
         title = _read_title([
             os.path.join(workdir, "input_issue.md"),
             os.path.join(input_base, "issues", f"issue_{num}.md"),
@@ -455,6 +467,8 @@ def collect_payload(cfg: dict) -> dict:
             "status": status,
             "status_label": STATUS_LABELS[status],
             "raw_status": raw_status,
+            "done_source": done_source,
+            "status_note": status_note,
             "stage": stage,
             "fetched": num in discovered,
             "verdict": rec.get("verdict") if isinstance(rec, dict) else None,
@@ -1062,6 +1076,8 @@ WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わり�
 <p class="note">「更新あり」は、取得時の更新チェックで GitHub 側の issue が手元の取得時点より
 後に更新されていた完了済み件です（表示は次回の取得まで残ります）。選択して実行すると、
 issue を再取得し、成果物を上書きして最初から（翻訳から）再実行します。</p>
+<p class="note">「成果物から判定」は、state.json に完了の記録が無い（clone 直後など）が
+final.md があるため完了とみなした件です。verdict・消費 credits は不明のため空欄です。</p>
 <p class="note">注：ターミナルから直接ハーネスを起動した場合の「実行中」は
 この画面では検出できません。実行中のキャンセルは画面からはできません
 （止める場合は Web UI を起動したターミナル側でプロセスを止めてください）。</p>
@@ -1137,6 +1153,14 @@ function render() {
       sub += '<div class="sub">' + (issue.fetched ? "取得済み" : "未取得") + "</div>";
     if (issue.failure_reason)
       sub += '<div class="sub">' + esc(issue.failure_reason) + "</div>";
+    // 成果物（final.md）から判定した完了は、バッジは「完了」のまま注記で区別する
+    if (issue.done_source === "artifact")
+      sub += '<div class="sub" title="' + esc(issue.status_note || "") +
+             '">成果物から判定</div>';
+    else if (issue.status_note)
+      sub += '<div class="sub">' + esc(issue.status_note) + "</div>";
+    const badgeTitle = issue.done_source === "artifact" && issue.status_note
+      ? ' title="' + esc(issue.status_note) + '"' : "";
     const can = selectable(issue);
     const url = issueUrl(issue);
     const numHtml = "#" + issue.number;
@@ -1153,7 +1177,7 @@ function render() {
       "<td>" + (url ? linkTo(url, numHtml) : numHtml) + "</td>" +
       "<td>" + (url && titleHtml ? linkTo(url, titleHtml) : titleHtml) +
         titleJaHtml + "</td>" +
-      '<td><span class="badge ' + issue.status + '">' +
+      '<td><span class="badge ' + issue.status + '"' + badgeTitle + ">" +
         esc(issue.status_label) + "</span>" + staleBadge(issue) + sub + "</td>" +
       "<td>" + esc(issue.verdict || "") + "</td>" +
       "<td>" + (issue.credits == null ? "" : issue.credits.toFixed(2)) + "</td>";
