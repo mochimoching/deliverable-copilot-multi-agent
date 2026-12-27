@@ -177,6 +177,70 @@ def discover_items(cfg: dict) -> list[int]:
     return sorted(n for n in nums if n not in exclude)
 
 
+# ---------------------------------------------------------------- 完了判定（#47）
+# state.json は git 管理外の作業用キャッシュなので、別環境で clone すると
+# 成果物（final.md）はあるのに state.json が無い。その場合でも誤って再実行
+# しないよう、final.md の存在を「完了」の証拠として扱う。優先順位:
+#   1. state が done                   → 完了（根拠 state）
+#   2. state が failed                 → 失敗（final.md があっても。再実行で
+#      検証に落ちた・途中で止まった final.md は未検証のため）
+#   3. state が途中段階（translated〜verified）→ 途中段階のまま（final.md が
+#      あっても。後処理・決定的検証が済んでいない final.md のため。再開すれば
+#      済んだ役割は呼ばずに検証だけ行う）
+#   4. 記録なし・pending・不明な値     → final.md があれば完了（根拠 artifact）
+#                                         無ければ未要約
+FINAL_NAME = "final.md"
+IN_PROGRESS_STATUSES = ("translated", "planned", "drafted", "reviewed",
+                        "fixed", "verified")
+
+
+def has_final(runs_dir: str, num) -> bool:
+    """成果物フォルダに中身のある final.md があるか（空ファイルは証拠にしない）。"""
+    path = os.path.join(runs_dir, str(num), FINAL_NAME)
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def judge_status(rec, final_exists: bool) -> tuple[str, str | None]:
+    """件の実効状態を (状態, 完了の根拠) で返す。
+
+    状態は done／failed／pending（途中段階を含む）、完了の根拠は
+    done のときだけ "state" または "artifact"（それ以外は None）。
+    """
+    raw = rec.get("status") if isinstance(rec, dict) else None
+    if raw == "done":
+        return "done", "state"
+    if raw == "failed":
+        return "failed", None
+    if raw in IN_PROGRESS_STATUSES:
+        return "pending", None
+    if final_exists:
+        return "done", "artifact"
+    return "pending", None
+
+
+def item_status(state: dict, num) -> tuple[str, str | None]:
+    """state と成果物フォルダ（RUNS_DIR）から件の実効状態を返す。"""
+    rec = (state.get("items") or {}).get(str(num))
+    return judge_status(rec, has_final(RUNS_DIR, num))
+
+
+def artifact_done_numbers(state_items: dict, runs_dir: str) -> list[int]:
+    """成果物（final.md）から完了と判定される件の番号（state で done の件は含まない）。"""
+    nums = []
+    if not os.path.isdir(runs_dir):
+        return nums
+    for name in os.listdir(runs_dir):
+        if not (name.isascii() and name.isdigit()):
+            continue
+        rec = (state_items or {}).get(name)
+        if judge_status(rec, has_final(runs_dir, name)) == ("done", "artifact"):
+            nums.append(int(name))
+    return sorted(nums)
+
+
 # ---------------------------------------------------------------- guidelines
 _GUIDELINES: dict = {}
 
@@ -964,10 +1028,13 @@ def run_fetch_only(cfg, args) -> int:
         try:
             state = load_state(cfg)
             fetch_cfg = cfg.get("fetch") or {}
+            # 成果物（final.md）から完了と判定される件もチェック対象に含める（#47）
             data = S.compute_stale(
                 RUNS_DIR, state.get("items") or {}, res["remote_updated"],
                 target={k: fetch_cfg.get(k)
-                        for k in ("owner", "repo", "milestone")})
+                        for k in ("owner", "repo", "milestone")},
+                artifact_done=artifact_done_numbers(
+                    state.get("items") or {}, RUNS_DIR))
             S.save_stale(RUNS_DIR, data)
             uc.update({"ok": True, "stale": [int(k) for k in data["stale"]],
                        "checked_done": data["checked_done"],
@@ -981,6 +1048,54 @@ def run_fetch_only(cfg, args) -> int:
         summary["update_check"] = uc
     print(FETCH_RESULT_PREFIX + json.dumps(summary, ensure_ascii=False))
     return 2 if res["errors"] else 0
+
+
+def select_todo(state, targets: list[int], forced: set[int]) -> list[int]:
+    """実行対象を選ぶ（スキップ理由は表示する）。
+
+    --force-items の件は状態によらず対象。done（state の記録）は黙ってスキップ。
+    state に完了の記録が無くても final.md がある件は、成果物から完了と判定して
+    スキップする（#47。別環境で clone して state.json が無い場合の誤再実行防止）。
+    """
+    todo = []
+    for n in targets:
+        if n in forced:
+            todo.append(n)
+            continue
+        st, source = item_status(state, n)
+        if st == "done":
+            if source == "artifact":
+                print(f"#{n}: final.md があるため完了済みとみなしてスキップ"
+                      "（state.json に完了の記録なし。再実行するには --force-items）")
+            continue
+        if st == "failed":
+            print(f"#{n}: failed のためスキップ（--reset-failed で再実行可）")
+            continue
+        todo.append(n)
+    return todo
+
+
+def status_counts(state, items) -> tuple[dict, list[int]]:
+    """状態ごとの件数（成果物判定の完了は done に数える）と、成果物判定の完了件。
+
+    途中段階は従来どおり state の値（translated 等）で数える。
+    """
+    counts: dict = {}
+    by_artifact = []
+    for n in items:
+        st, source = item_status(state, n)
+        if st == "done":
+            key = "done"
+            if source == "artifact":
+                by_artifact.append(n)
+        elif st == "failed":
+            key = "failed"
+        else:
+            raw = (state.get("items") or {}).get(str(n), {})
+            raw = raw.get("status") if isinstance(raw, dict) else None
+            key = raw if raw in IN_PROGRESS_STATUSES else "pending"
+        counts[key] = counts.get(key, 0) + 1
+    return counts, by_artifact
 
 
 def parse_numbers(text: str | None, flag: str) -> list[int]:
@@ -1245,11 +1360,11 @@ def main() -> int:
     all_items = discover_items(cfg)
 
     if args.status:
-        counts = {}
-        for n in all_items:
-            st = state["items"].get(str(n), {}).get("status", "pending")
-            counts[st] = counts.get(st, 0) + 1
+        counts, by_artifact = status_counts(state, all_items)
         print(f"対象 {len(all_items)} 件: {counts}")
+        if by_artifact:
+            print(f"  うち成果物（final.md）から完了と判定 {len(by_artifact)} 件"
+                  f"（state.json に完了の記録なし）: {by_artifact}")
         print(f"累積クレジット (run-log): {log_total_credits():.2f}")
         return 0
 
@@ -1280,23 +1395,11 @@ def main() -> int:
         if n not in targets:
             targets.append(n)
     forced = set(force_items)
-    todo = []
-    for n in targets:
-        st = state["items"].get(str(n), {}).get("status", "pending")
-        if n in forced:
-            todo.append(n)
-            continue
-        if st == "done":
-            continue
-        if st == "failed":
-            print(f"#{n}: failed のためスキップ（--reset-failed で再実行可）")
-            continue
-        todo.append(n)
+    todo = select_todo(state, targets, forced)
     if args.limit:
         todo = todo[:args.limit]
 
-    done_count = sum(1 for n in all_items
-                     if state["items"].get(str(n), {}).get("status") == "done")
+    done_count = sum(1 for n in all_items if item_status(state, n)[0] == "done")
     print(f"対象 {len(all_items)} 件 / 完了済み {done_count} 件 / "
           f"今回の実行対象 {len(todo)} 件: {todo}")
     if forced:
@@ -1349,10 +1452,7 @@ def main() -> int:
             return 130
 
     total = log_total_credits()
-    counts = {}
-    for n in all_items:
-        st = state["items"].get(str(n), {}).get("status", "pending")
-        counts[st] = counts.get(st, 0) + 1
+    counts, _by_artifact = status_counts(state, all_items)
     print(f"終了: 状態 {counts} / 累積クレジット {total:.2f}")
     return 0
 
