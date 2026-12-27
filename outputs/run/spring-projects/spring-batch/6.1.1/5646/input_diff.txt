@@ -1,0 +1,62 @@
+Issue #5646: `JdbcBatchItemWriter` rejects `?` placeholders combined with a PostgreSQL `::` cast
+Reference: PR #5647 (2026-11-05T04:21:11Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5647
+
+--- Diff ---
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JdbcParameterUtils.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JdbcParameterUtils.java
+index 2722a165bd..c7ef2366df 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JdbcParameterUtils.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JdbcParameterUtils.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2002-2024 the original author or authors.
++ * Copyright 2002-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -29,6 +29,7 @@
+  * @author Juergen Hoeller
+  * @author Marten Deinum
+  * @author Taeik Lim
++ * @author Jae Eok Lim
+  * @since 2.0
+  */
+ public abstract class JdbcParameterUtils {
+@@ -75,7 +76,11 @@ public static int countParameterPlaceholders(String sql, List<String> namedParam
+ 					currentQuote = sql.charAt(i);
+ 				}
+ 				else {
+-					if (sql.charAt(i) == ':' || sql.charAt(i) == '&') {
++					if (sql.startsWith("::", i)) {
++						// PostgreSQL-style "::" casting operator, not a named parameter
++						i++;
++					}
++					else if (sql.charAt(i) == ':' || sql.charAt(i) == '&') {
+ 						int j = i + 1;
+ 						StringBuilder parameter = new StringBuilder();
+ 						while (j < sql.length() && parameterNameContinues(sql, j)) {
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JdbcParameterUtilsTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JdbcParameterUtilsTests.java
+index 6f180a164d..4cec8ef2f6 100644
+--- a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JdbcParameterUtilsTests.java
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JdbcParameterUtilsTests.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2002-2022 the original author or authors.
++ * Copyright 2002-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -67,4 +67,12 @@ void testCountParameterPlaceholders() {
+ 		assertEquals(3, l.size());
+ 	}
+ 
++	@Test
++	void testCountParameterPlaceholdersWithTypeCast() {
++		List<String> l = new ArrayList<>();
++		assertEquals(2, JdbcParameterUtils.countParameterPlaceholders("INSERT INTO t VALUES (?, ?::jsonb)", l));
++		assertEquals(1, JdbcParameterUtils.countParameterPlaceholders("SELECT * FROM t WHERE created::date = ?", l));
++		assertTrue(l.isEmpty());
++	}
++
+ }
+

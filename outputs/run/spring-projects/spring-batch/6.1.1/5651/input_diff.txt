@@ -1,0 +1,54 @@
+Issue #5651: `JobRepository#findJobInstances(String)` treats `_` and `%` in the job name as wildcards
+Reference: PR #5652 (2026-11-05T05:37:30Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5652
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDao.java
+index 41a456fa21..76cb373d57 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDao.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
++ * Copyright 2006-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -57,6 +57,7 @@
+  * @author Mahmoud Ben Hassine
+  * @author Parikshit Dutta
+  * @author Yanming Zhou
++ * @author Jae Eok Lim
+  */
+ public class JdbcJobInstanceDao extends AbstractJdbcBatchMetadataDao implements JobInstanceDao, InitializingBean {
+ 
+@@ -116,7 +117,7 @@ SELECT COUNT(*)
+ 	private static final String FIND_JOB_INSTANCES_BY_JOB_NAME = """
+ 			SELECT JOB_INSTANCE_ID, JOB_NAME
+ 			FROM %PREFIX%JOB_INSTANCE
+-			WHERE JOB_NAME LIKE :jobName
++			WHERE JOB_NAME = :jobName
+ 			""";
+ 
+ 	private static final String FIND_LAST_JOB_INSTANCE_BY_JOB_NAME = """
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDaoTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDaoTests.java
+index e907f91af8..29ce444b69 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDaoTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDaoTests.java
+@@ -209,4 +209,15 @@ void testGetJobInstanceIds() {
+ 		assertTrue(jobInstanceIds.contains(second.getId()));
+ 	}
+ 
++	@Test
++	void testGetJobInstancesByNameDoesNotTreatUnderscoreAsWildcard() {
++		jdbcJobInstanceDao.createJobInstance("import_job", new JobParameters());
++		jdbcJobInstanceDao.createJobInstance("import-job", new JobParameters());
++
++		List<JobInstance> jobInstances = jdbcJobInstanceDao.getJobInstances("import_job");
++
++		assertEquals(1, jobInstances.size());
++		assertEquals("import_job", jobInstances.get(0).getJobName());
++	}
++
+ }
+
