@@ -1,27 +1,19 @@
 {
- "budget_stop_credits": 1200,
+ "budget_stop_credits": 600,
  "budget_warn_credits": 300,
  "bug_section": "バグの発生タイミング",
  "call_timeout_sec": 900,
  "copilot_bin": "copilot",
  "diff_change_warn_ratio": 0.6,
  "diff_max_chars": 60000,
- "exclude_issues": [
-  3757,
-  4169,
-  4804
- ],
+ "exclude_issues": [],
  "fetch": {
   "enabled": true,
   "issue_numbers": null,
   "max_comments": 20,
   "max_diff_size": 50000,
   "max_issues": 100,
-  "milestone": "6.1.1",
-  "order": "asc",
-  "owner": "spring-projects",
-  "repo": "spring-batch",
-  "state": "closed"
+  "order": "asc"
  },
  "format_retries": 1,
  "guideline_files": {
@@ -32,8 +24,8 @@
  "guidelines_dir": "guidelines",
  "input_base": null,
  "input_warn_chars": 45000,
- "model": "claude-sonnet-5.6",
- "plantuml_jar": "../lib/plantuml-1.2026.10.jar",
+ "model": "claude-sonnet-5.5",
+ "plantuml_jar": null,
  "plantuml_java": "java",
  "required_sections": [
   "課題概要",
@@ -44,6 +36,19 @@
   "課題概要",
   "原因",
   "対応方針"
+ ],
+ "targets": [
+  {
+   "owner": "spring-projects",
+   "repo": "spring-batch",
+   "milestone": "6.1.0-RC1",
+   "state": "closed",
+   "exclude_issues": [
+    3757,
+    4169,
+    4804
+   ]
+  }
  ],
  "translation_min_ratio": 0.35,
  "webui_port": 8765
