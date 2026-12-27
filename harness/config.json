@@ -33,6 +33,8 @@
  "input_base": null,
  "input_warn_chars": 45000,
  "model": "claude-sonnet-5.5",
+ "plantuml_jar": null,
+ "plantuml_java": "java",
  "required_sections": [
   "課題概要",
   "原因",
