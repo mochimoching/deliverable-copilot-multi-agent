@@ -12,7 +12,9 @@
 """
 from __future__ import annotations
 
+import json
 import os
+from datetime import datetime, timezone
 
 from github_client import GitHubClient, normalize_issue
 
@@ -60,6 +62,34 @@ def effective_input_base(cfg: dict) -> str:
     return inputs_markdown_dir(cfg)
 
 
+def meta_path(cfg: dict, number: int) -> str:
+    """取得時メタ情報（GitHub の updated_at 等）の保存先。
+
+    issue Markdown の形式は従来互換のまま変えず、別ファイルに持つ（#43）。
+    """
+    return os.path.join(inputs_markdown_dir(cfg), "issues_meta",
+                        f"issue_{number}.json")
+
+
+def read_meta(cfg: dict, number: int) -> dict | None:
+    try:
+        with open(meta_path(cfg, number), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_meta(cfg: dict, issue: dict) -> None:
+    path = meta_path(cfg, issue["number"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    meta = {"number": issue["number"], "updated_at": issue.get("updated_at"),
+            "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=1)
+        fh.write("\n")
+
+
 def _write_diff(diff_dir: str, issue: dict, closing: dict,
                 client: GitHubClient, max_diff_size: int) -> bool:
     """closing PR / commit の diff を従来形式で保存する。"""
@@ -93,6 +123,12 @@ def fetch_missing(cfg: dict, force: bool = False,
     repo/milestone/state/order で一覧を取得し、exclude_issues を除いた
     件を対象にする。既にファイルがある件は再取得しない（force のみ例外）。
 
+    一覧取得（numbers 無し）の場合は、一覧の各 issue の updated_at を
+    result["remote_updated"]（{番号: updated_at}。exclude 適用前の全件）に
+    入れて返す（更新チェック用。追加の API 呼び出しはしない）。
+    取得した件は issues_meta/issue_<番号>.json に updated_at を記録する。
+    一覧取得そのものの失敗（認証エラー等）は例外として呼び出し側に返す。
+
     エラー（レート制限含む）が発生したら、その時点で残りを中止して
     結果を返す（粘らない）。
     """
@@ -118,7 +154,9 @@ def fetch_missing(cfg: dict, force: bool = False,
         targets = sorted(n for n in raw_map if n not in exclude)
 
     result = {"targets": targets, "fetched": [], "skipped": [],
-              "errors": [], "dir": md_dir}
+              "errors": [], "dir": md_dir,
+              "remote_updated": {n: r.get("updated_at")
+                                 for n, r in raw_map.items()}}
     for n in targets:
         dst = os.path.join(issues_dir, f"issue_{n}.md")
         if os.path.exists(dst) and not force:
@@ -134,9 +172,15 @@ def fetch_missing(cfg: dict, force: bool = False,
             issue = normalize_issue(raw, comments, closing)
             with open(dst, "w", encoding="utf-8") as fh:
                 fh.write(issue_markdown(issue))
+            _write_meta(cfg, issue)
             if closing:
                 _write_diff(diff_dir, issue, closing, client,
                             f.get("max_diff_size", 50000))
+            else:
+                # 取り直しで closing 参照が無くなった場合、古い diff を残さない
+                old_diff = os.path.join(diff_dir, f"issue_{n}.txt")
+                if os.path.exists(old_diff):
+                    os.remove(old_diff)
             result["fetched"].append(n)
             log(f"    [fetch] #{n} 取得 (comments={len(issue['comments'])}, "
                 f"diff={'あり' if closing else 'なし'})")
