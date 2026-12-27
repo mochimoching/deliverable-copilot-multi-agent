@@ -11,8 +11,19 @@
 - `.agent.md` の frontmatter（tools／handoffs／model 等）の現行仕様を公式ドキュメントで確認する。効き方は実行面（VS Code／CLI／cloud）とバージョンで違う。CLI では handoffs が無視される版がある（遷移は人が送るかハーネスが実行する）
 
 ## 共通：config.json の見直し項目と仕組み
-- `model`：実際に呼べることを確認したモデル名（例：`claude-sonnet-5.5`）
-- `copilot_bin`：既定 `copilot`（PATH 検索）。PATH になければ `~/.local/bin/copilot` も探す（Linux/macOS 向け）。どちらにもなければ実パスを書く
+- `backends`：AI サービスごとの設定（#53）。両サービスで項目名をそろえ、予算の単位はサービスで決まる（copilot＝credits、claude＝USD）
+```json
+"backend": "copilot",
+"backends": {
+  "copilot": {"bin": "copilot", "model": "claude-sonnet-5.5", "budget_warn": 300, "budget_stop": 600},
+  "claude": {"bin": "claude", "model": "claude-sonnet-5-5", "budget_warn": 15, "budget_stop": 30, "role_prompt": "auto", "extra_args": []}
+}
+```
+  - `model`：実際に呼べることを確認したモデル名（既定 copilot `claude-sonnet-5.5`／claude `claude-sonnet-5-5`）。`null` で `--model` を付けず CLI 既定に任せる
+  - `bin`：実行ファイル（既定はサービス名 `copilot`／`claude`、PATH 検索）。PATH になければ `~/.local/bin/<サービス名>` も探す（Linux/macOS 向け）。どちらにもなければ実パスを書く
+  - `budget_warn`／`budget_stop`：予算ガードのしきい値（既定 copilot 300／600 credits、claude 15／30 USD）。0 以上の数値
+  - 書かなかった項目は既定値。未知のサービス名・未知の項目・型の違う値は起動時にエラーで止まる
+  - 旧形式の平坦なキー（`model`／`copilot_bin`／`budget_warn_credits`／`budget_stop_credits`／`claude_model`／`claude_bin`／`budget_warn_usd`／`budget_stop_usd`／`claude_role_prompt`／`claude_extra_args`）も後方互換として読む（両方あれば項目ごとに `backends` 側が優先）
 - `input_base`：入力（原文＋差分）の置き場所。null なら自前取得して `inputs/` に保存。パス指定なら外部フォルダから読む
 - `targets`：要約する対象（GitHub リポジトリ＋milestone）の配列。各要素は `owner`／`repo`／`milestone`／`state`（必須）、`name`（省略可。省略時の表示名は `owner/repo@milestone`）、`exclude_issues`（省略可。その対象だけトップレベルの `exclude_issues` を置き換える）。先頭が既定の対象で、CLI は `--target <name>`、Web UI は画面上部のリストボックスで選ぶ。name の重複・必須項目の欠落・owner/repo/milestone が同じ対象の重複はエラー（起動時・実行時）
 ```json
@@ -23,8 +34,7 @@
 ```
 - `fetch`：全対象に共通の取得設定（enabled／max_issues／max_comments／max_diff_size／order／issue_numbers）。`targets` が無い／空の場合だけ、従来どおり `fetch` の owner／repo／milestone／state が唯一の対象になる（後方互換）。トップレベルの `exclude_issues` は実行対象から外す件の共通指定
 - 取得入力の保存先は `harness/inputs/{owner}/{repo}/{milestone}/{state}/current/markdown/`（#49 で owner を追加。同名 repo の別 owner と衝突しないため）。旧レイアウト `inputs/{repo}/...` の取得済み入力は読まれないので**再取得が必要**（inputs/ は git 管理外。次回の通常実行・`--fetch-only`・Web UI の「issue を取得」で取り直される。成果物 outputs/run/ の場所は変わらず、完了済みの件は完了のまま）
-- `budget_warn_credits`／`budget_stop_credits`：Copilot 用（単位 credits）。目安は月枠の2割で警告、4割で停止（月枠1,500 の例：300／600）
-- `budget_warn_usd`／`budget_stop_usd`：Claude Code 用（単位 USD。既定 15／30）。下記「AI サービスの切り替え」参照
+- 予算の目安：`backends.copilot.budget_warn`／`budget_stop` は月枠の2割で警告、4割で停止（月枠1,500 の例：300／600）。`backends.claude` 側（USD）は下記「AI サービスの切り替え」参照
 - `diff_max_chars`／`input_warn_chars`：題材の入力サイズに合わせる
 - `required_sections`／`summary_template_sections`：既定は課題概要／原因／対応方針。題材が変われば差し替える
 - `guidelines_dir`／`guideline_files`：既定は同梱の `guidelines`（相対指定、絶対パスも可）。実行時に全文をプロンプトへ渡す
@@ -37,11 +47,12 @@
 ## 共通：AI サービスの切り替え（GitHub Copilot／Claude Code。#51）
 - **既定は GitHub Copilot**。会社環境では Copilot のみ許可されているため、`backend` は `"copilot"` のまま使う。Claude Code は個人環境用
 - `backend`：`"copilot"`（既定）または `"claude"`。CLI の `--backend copilot|claude` が config より優先、Web UI は画面上部の「AI サービス」リストボックスで選ぶ（実行のたびに `--backend` を明示して起動する）。それ以外の値はエラーで止まる
-- モデル：Copilot は従来どおり `model`、Claude Code は `claude_model`（既定 `"claude-sonnet-5-5"`。Copilot 側と同じ Sonnet 5.5 系にそろえている）。`null` にすると `--model` を付けず CLI 既定に任せ、事前確認の応答から実際のモデル名を取って AI明示・記録に使う
-- `claude_bin`：既定 `claude`。解決方式は `copilot_bin` と同じ（PATH → `~/.local/bin/claude` → 設定値）
+- サービスごとの設定は `backends.copilot`／`backends.claude`（上記「config.json の見直し項目」）
+- モデル：`backends.claude.model` の既定は `"claude-sonnet-5-5"`（Copilot 側と同じ Sonnet 5.5 系にそろえている）。`null` にすると `--model` を付けず CLI 既定に任せ、事前確認の応答から実際のモデル名を取って AI明示・記録に使う
+- `backends.claude.bin`：既定 `claude`。解決方式は Copilot と同じ（PATH → `~/.local/bin/claude` → 設定値）
 - `agents_dir`：役割定義の置き場所（既定 null＝リポジトリの `.github/agents/`）。Claude Code では各 `.agent.md` の本文をシステムプロンプトに追記して渡す（frontmatter の `tools` は許可の上限としてだけ使う）
-- `claude_role_prompt`：役割定義の渡し方。既定 `"auto"`（`claude_bin` が `.cmd`／`.bat` の npm シム、または本文が長い場合は標準入力の先頭に埋め込み、それ以外は `--append-system-prompt`）。`"arg"`／`"stdin"` で固定もできる
-- `claude_extra_args`：Claude Code に追加で渡す引数（既定 `[]`。例：MCP サーバを読ませない `--strict-mcp-config`。使う版で有効か確認してから足す）
+- `backends.claude.role_prompt`：役割定義の渡し方。既定 `"auto"`（`bin` が `.cmd`／`.bat` の npm シム、または本文が長い場合は標準入力の先頭に埋め込み、それ以外は `--append-system-prompt`）。`"arg"`／`"stdin"` で固定もできる
+- `backends.claude.extra_args`：Claude Code に追加で渡す引数（既定 `[]`。例：MCP サーバを読ませない `--strict-mcp-config`。使う版で有効か確認してから足す）
 - Claude Code 利用時の前提：
   - Claude Code を導入し、**ターミナルで `claude` を起動して /login でログイン済み**であること（サブスクリプション認証）。ハーネスは `ANTHROPIC_API_KEY`／`ANTHROPIC_AUTH_TOKEN` を子プロセスに渡さない（API キー認証＝従量課金に切り替わらないようにするため）。ログインしていないと事前確認で止まり、`/login` するよう案内が出る
   - 利用上限・レート制限に達した場合も事前確認（または実行中の呼び出し）で止まる。時間をおいて再実行する
@@ -91,7 +102,7 @@ Copy-Item .github\agents\*.agent.md "$env:USERPROFILE\.copilot\agents\"
 - 記録を残す：面（VS Code／CLI／cloud）、消費 credits、verdict と指摘件数、fixer が範囲外を触らなかったか、人の手戻し回数
 - 成功基準：全遷移が定義どおり／reviewer が JSON のみ返す／fixer が指摘範囲外を変更しない／消費が記録できる。2〜3件で型が固まれば完了
 - **3. Copilot CLI の導入とログイン**：公式の現行手順で導入する（winget、または `npm install -g @github/copilot`。npm の場合は Node.js が前提）
-- npm 経由では `copilot.cmd` というシム経由の起動になる場合があるが、ハーネス（Python の subprocess）からそのまま起動できることを 2026-12-27 に確認済み。起動できない場合は `copilot_bin` に実行ファイルの実パスを書くことを試す
+- npm 経由では `copilot.cmd` というシム経由の起動になる場合があるが、ハーネス（Python の subprocess）からそのまま起動できることを 2026-12-27 に確認済み。起動できない場合は `backends.copilot.bin` に実行ファイルの実パスを書くことを試す
 - `copilot login` で作業用アカウントにログインする（アカウントの取り違えに注意）。`copilot --agent <名前>` で呼べることも最小プロンプトで確認する
 - 疎通は表示上の状態でなく最小の実呼び出しで確認し、消費 credits が表示されることを見る。利用可能モデルはプランと組織設定で変わるので、config のモデル名は呼べることを確認してから固定する
 - **4. ハーネスの配置と実行**：`python --version` で Python 3 を確認する（Microsoft Store の案内が開く場合は python.org 等から導入し直す）。ハーネス一式を作業フォルダにコピーして `config.json` を見直す
@@ -148,12 +159,12 @@ python webui.py --port 8780  # ポートを変える場合
 | handoffs で遷移しない | 実行面・バージョンによっては無視される仕様。遷移は人が送るか、ハーネスで実行する |
 | 消費が想定より速い | 入力サイズが主因になりやすい（大きい件では単価が2倍近くになることがある）。入力を小さく分ける、予算ガードの stop を下げる |
 | ログインが外れている | 表示上の有効期限でなく実呼び出しで確認し、再ログインする |
-| Windows でハーネスから copilot を起動できない | npm シム（copilot.cmd）経由が原因の可能性。copilot_bin に実パスを書いて試す（2026-12-27 の確認ではシム経由のまま起動・完走できた） |
+| Windows でハーネスから copilot を起動できない | npm シム（copilot.cmd）経由が原因の可能性。backends.copilot.bin に実パスを書いて試す（2026-12-27 の確認ではシム経由のまま起動・完走できた） |
 | 事前確認で「Classic Personal Access Tokens (ghp_) are not supported by Copilot」 | 取得用 GITHUB_TOKEN が CLI に渡り、保存済みログインより優先されたため。修正版では CLI 起動時に自動で除外される。旧版の回避策：`--fetch-only` で取得後に環境変数 GITHUB_TOKEN を外して実行する |
 | UnicodeDecodeError（'cp932' codec can't decode） | 日本語 Windows で CLI 出力を cp932 復号していたため。修正版で UTF-8 指定に解消。旧版の回避策：環境変数 PYTHONUTF8=1 を設定して実行する |
 | Windows で役割がファイルを作成せず短い返答で終わる／ログが JSON でなくプレーンテキスト | 旧版がプロンプトをコマンドライン引数（-p）で渡しており、npm シム（copilot.cmd）経由の cmd.exe 解析で長大な引数が壊れ、後続オプションまで巻き込まれたため。修正版ではプロンプトを標準入力で渡して解消 |
 | Claude Code で事前確認が「認証エラー」「/login」で止まる | ターミナルで `claude` を起動して /login でログインする。ハーネスは ANTHROPIC_API_KEY を渡さないため、API キーだけの環境では動かない（意図どおり） |
-| Claude Code で役割がファイルを作らず終わる | run-log の `permission_denials` を確認する。許可リスト（書き込みは成果物1ファイルだけ）外の操作が拒否されている。Windows の npm シム経由なら `claude_role_prompt` が auto（標準入力に埋め込み）になっているか確認する |
+| Claude Code で役割がファイルを作らず終わる | run-log の `permission_denials` を確認する。許可リスト（書き込みは成果物1ファイルだけ）外の操作が拒否されている。Windows の npm シム経由なら `backends.claude.role_prompt` が auto（標準入力に埋め込み）になっているか確認する |
 | Web UI が「ポート <番号> で起動できませんでした」で起動しない | ポートが他のプロセスで使用中。`--port <番号>` で別ポートを指定するか、config.json の `webui_port` を変更する |
 | Web UI で状態が途中段階（例：未要約・レビュー済み）のまま止まって見える | 実行が途中で終わった件。選択して再実行すればその段階から再開して完了できる。済んだ役割は呼び直さないので、残りの役割が無ければ消費は事前確認分のみ（fixer 等が残っていればその分も消費） |
 | Web UI からの実行が失敗した／止まった | 保存先フォルダ（state.json と同じ場所）の `webui-run.log` にハーネスの出力が残るので、まずそこを見る。画面のログ末尾にも表示される。件の成果物や状態を削除する前に必ずログを確認する |
