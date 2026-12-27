@@ -1,0 +1,47 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "must",
+      "location": "「対応方針」の「業務への影響」、および「課題概要」の表の「PostgreSQL（読み込み）」行とシーケンス図の「auto-commit が無効な場合」",
+      "reason": "`auto-commit` を無効にするだけで分割取得になると読めます。しかし、NOTE と要約がリンクしている PostgreSQL JDBC のドキュメントでは、カーソルによる取得にフェッチサイズの指定（0 以外）も使います。pgjdbc の既定のフェッチサイズは 0（全件取得）で、`JdbcCursorItemReader` も未指定ならドライバーに値を渡しません。この読者が `auto-commit` だけを変更すると、OOM が解消しないおそれがあります。",
+      "fix": "「業務への影響」の `auto-commit` の確認を勧める文の直後に、「あわせて `JdbcCursorItemReader` の `setFetchSize(int)` に 0 より大きい値を指定しているかも確認してください。NOTE 本文にはありませんが、リンク先の PostgreSQL JDBC のドキュメントではフェッチサイズの指定も必要とされています」という趣旨の1〜2文を加える。図の区切り見出しも「auto-commit が無効で、フェッチサイズを指定した場合(サーバー側カーソル)」に変える。"
+    },
+    {
+      "severity": "should",
+      "location": "「対応方針」の「業務への影響」",
+      "reason": "確認を勧めているのは PostgreSQL の利用者だけです。課題概要の表で MySQL の注意点を2行使って紹介しているのに、MySQL を使う読者は自分のバッチで何を確認すればよいか分かりません。",
+      "fix": "段落を「共通（ライブラリの動作は変わらない）」「PostgreSQL の場合」「MySQL の場合」の箇条書き3点に分ける。MySQL の項目には「大量データを `JdbcCursorItemReader` で読むバッチは、表の方法1か方法2の設定が入っているか確認する。`JdbcBatchItemWriter` で大量に書き込むバッチは `rewriteBatchedStatements=true` を検討する」と書き、issue のコメントに基づく情報であることを添える。"
+    },
+    {
+      "severity": "should",
+      "location": "「課題概要」の表の「MySQL（読み込み）」行、`setVerifyCursorPosition(false)`",
+      "reason": "`setVerifyCursorPosition` は日常的に触る設定ではなく、何を止める設定なのかの説明もありません。読者は、無効にしてよいものか判断できずに手が止まります。",
+      "fix": "「用語の補足」に `verifyCursorPosition` の項目を追加し、「`RowMapper` などの処理がカーソル位置を勝手に動かしていないかを、`JdbcCursorItemReader` が検証する設定（既定は有効）。issue のコメントでは、1行ずつのストリーミング時は無効にする必要があるとされている」という趣旨を1〜2文で書く。"
+    },
+    {
+      "severity": "should",
+      "location": "「課題概要」の表の「MySQL（書き込み）」行「`JdbcBatchItemWriter` の性能に改善の余地がある」",
+      "reason": "`rewriteBatchedStatements=true` が何をする設定なのか説明がなく、「改善の余地がある」という表現もあいまいです。元のコメントは「パフォーマンスが大幅に向上する」と述べており、読者に効果が伝わりません。",
+      "fix": "「起きること」欄を「既定の設定では `JdbcBatchItemWriter` の一括書き込みの性能を引き出せない（OOM とは別の話題）」に、「対処」欄を「JDBC URL に `rewriteBatchedStatements=true` を追加する。複数の INSERT などをまとめて送るようになり、コメントでは性能が大幅に向上するとされている」に変える。"
+    },
+    {
+      "severity": "should",
+      "location": "シーケンス図の「サーバー側カーソル」、および「対応方針」の NOTE の説明の2点目「サーバー側カーソルを有効にして」",
+      "reason": "「サーバー側カーソル」が説明なしに使われています。用語の補足にある「カーソルベースの読み込み」との違いが分からないと、カーソルで読む `JdbcCursorItemReader` でなぜ全件がメモリに載るのか、読者は理解できません。",
+      "fix": "「用語の補足」の「カーソルベースの読み込み」の直後に「サーバー側カーソル」の項目を追加し、「クエリ結果を DB 側に置いたまま、ドライバーが一定の行数ずつ取り寄せる方式。これが使われないと、リーダーが1行ずつ読んでいても、ドライバーは先に全件をメモリに載せることがある」と1〜2文で補足する。"
+    },
+    {
+      "severity": "should",
+      "location": "「対応方針」の「issue と差分の齟齬」の3項目",
+      "reason": "1項目目と3項目目は、どちらも「差分は NOTE の追加だけで、他の内容は含まれない」という同じ話です。また「入力からは判断できません」「提供された差分」は要約の作成者側の事情を示す言葉で、読者には何を指すのか伝わりません。",
+      "fix": "1項目目と3項目目を「issue は付録の追加を求めているが、PR #5426 の差分は既存ページへの NOTE 追加のみで、付録や MySQL、`SKIP LOCKED`、`rewriteBatchedStatements` の記述は含まれない。別の PR やコミットで対応された可能性がある」と1項目にまとめる。「入力からは判断できません」は「issue と PR #5426 の差分からは判断できません」に、「提供された差分」は「PR #5426 の差分」に置き換える。"
+    },
+    {
+      "severity": "nit",
+      "location": "「業務への影響」の最後の文「issue の例のように `DataSource` を独自に Bean 定義している場合は、…」",
+      "reason": "条件、理由、助言が一文に詰め込まれていて長く、「実際の値も確認しておくと安心です」だけでは、何をすればよいかがはっきりしません。",
+      "fix": "「`DataSource` を独自に Bean 定義している場合、`spring.datasource.hikari.auto-commit` は反映されないことがあります。その場合は、issue の例のように Bean 定義の中で `hikariDataSource.setAutoCommit(false)` を呼ぶ方法があります。」と2文に分ける。"
+    }
+  ]
+}
