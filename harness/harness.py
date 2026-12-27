@@ -349,6 +349,78 @@ def _embed(title: str, guideline: str) -> str:
             f"===== ガイドライン終了（{title}） =====\n")
 
 
+# ---------------------------------------------------------------- key files (#55)
+# writer / fixer に提示する変更対象の主要ファイルの上限件数
+KEY_FILES_MAX = 10
+# 一覧で優先するソースコードの拡張子（クラス名として本文に出しやすいもの）
+_CODE_EXTS = (".java", ".kt", ".groovy", ".scala")
+
+
+def key_files(diff_text: str | None) -> list[str] | None:
+    """検証5と同じ基準（validate.source_files）の主要ファイル名一覧。
+
+    diff が無い題材は None。重複を除き、ソースコード（_CODE_EXTS）を先に、
+    それ以外（pom.xml・ドキュメント等）を後に並べる（各群内は diff の出現順）。
+    """
+    if diff_text is None:
+        return None
+    seen: list[str] = []
+    for name in V.source_files(diff_text):
+        if name not in seen:
+            seen.append(name)
+    code = [n for n in seen if n.lower().endswith(_CODE_EXTS)]
+    other = [n for n in seen if not n.lower().endswith(_CODE_EXTS)]
+    return code + other
+
+
+def key_files_block(files: list[str] | None, limit: int = KEY_FILES_MAX) -> str:
+    """プロンプトに埋め込む一覧（先頭 limit 件＋「ほかN件」）。空なら ""。"""
+    if not files:
+        return ""
+    lines = []
+    for name in files[:limit]:
+        stem = os.path.splitext(name)[0]
+        if stem != name and name.lower().endswith(_CODE_EXTS):
+            lines.append(f"  - `{name}`（クラス名 `{stem}`）")
+        else:
+            lines.append(f"  - `{name}`")
+    if len(files) > limit:
+        lines.append(f"  - ほか{len(files) - limit}件（省略）")
+    return "\n".join(lines) + "\n"
+
+
+def _writer_key_files_note(files: list[str] | None) -> str:
+    block = key_files_block(files)
+    if not block:
+        return ""
+    return (
+        "- 【必須】この修正の変更対象の主要ファイル（diff から抽出。"
+        "テストファイルは除外）は次のとおりです:\n"
+        + block +
+        "  変更対象の主要ファイル名（クラス名）を本文（課題概要／原因／"
+        "対応方針のいずれか）に必ず含めること。ファイル名の列挙だけで"
+        "済ませず、変更内容の説明の中で自然に触れること（例：「`FooReader` "
+        "に状態を保持する処理を追加した」）。少なくとも中心となる変更対象の"
+        "名前は必ず出すこと。名前はバッククォートで囲むこと。この言及が"
+        "無い要約は検証で不合格になります。\n")
+
+
+def _fixer_key_files_note(files: list[str] | None) -> str:
+    block = key_files_block(files)
+    if not block:
+        return ""
+    return (
+        "【必須】この修正の変更対象の主要ファイル（diff から抽出。テスト"
+        "ファイルは除外）は次のとおりです:\n"
+        + block +
+        "修正の際、本文中のこれらのファイル名（クラス名）への言及を消さない"
+        "でください。draft.md の本文（課題概要／原因／対応方針）にどれも"
+        "現れていない場合は、変更内容の説明の中で自然に触れる形で、中心と"
+        "なる変更対象の名前をバッククォートで囲んで追加してください"
+        "（これは issues に無くても行うこと）。この言及が無い要約は検証で"
+        "不合格になります。\n")
+
+
 # ---------------------------------------------------------------- prompts
 def translator_prompt(guideline: str, retry_note: str = "") -> str:
     return (
@@ -416,7 +488,8 @@ def planner_prompt(guideline: str, retry_note: str = "") -> str:
 
 def writer_prompt(num: int, sections: list[str], guideline: str,
                   bug_section: str, is_bug: bool,
-                  retry_note: str = "") -> str:
+                  retry_note: str = "",
+                  files: list[str] | None = None) -> str:
     heads = "\n".join(f"## {s}" for s in sections)
     if is_bug:
         bug_note = (
@@ -446,6 +519,7 @@ def writer_prompt(num: int, sections: list[str], guideline: str,
         "- 対応方針には diff の解析結果を統合し、issue 本文と diff の内容に"
         "齟齬がある場合はその旨を明記してください。diff が無い場合は本文のみ"
         "から書いてください。\n"
+        + _writer_key_files_note(files) +
         "- クラス名・メソッド名はバッククォートで囲み、Issue参照はリンク"
         "形式を維持してください。入力にない情報を書かないこと。断定できない"
         "ことは推測と分かるように書くこと。\n"
@@ -486,14 +560,17 @@ def reviewer_prompt(guideline: str, retry_note: str = "") -> str:
     )
 
 
-def fixer_prompt(retry_note: str = "") -> str:
+def fixer_prompt(retry_note: str = "",
+                 files: list[str] | None = None) -> str:
     return (
         "このフォルダの draft.md と review.json を read ツールで読んでください。\n"
         "review.json の issues に挙げられた箇所だけを修正し、結果を final.md に "
-        "write ツールで作成してください。issues にない改善はしないでください。\n"
+        "write ツールで作成してください。issues にない改善はしないでください"
+        "（下記の変更対象ファイル名の扱いを除く）。\n"
         "見出し構成（## 課題概要、## 原因、## 対応方針、あれば "
         "## バグの発生タイミング）は変えないでください。AI明示の行は"
         "付けないでください（ハーネスが後処理で付与します）。\n"
+        + _fixer_key_files_note(files) +
         "作業後に、修正した箇所の要約だけを短く返してください。"
         + retry_note
     )
@@ -786,6 +863,9 @@ def process_item(cfg, state, num: int) -> None:
     save_state(state)
     guidelines = load_guidelines(cfg)
     bug_section = cfg.get("bug_section", "バグの発生タイミング")
+    # 変更対象の主要ファイル（検証5と同じ基準。diff が無い題材は None）。
+    # writer / fixer のプロンプトに明示して検証5の不合格を防ぐ（#55）
+    files = key_files(diff_text)
 
     translated_path = os.path.join(workdir, "translated.md")
     plan_path = os.path.join(workdir, "plan.md")
@@ -854,7 +934,7 @@ def process_item(cfg, state, num: int) -> None:
                 cfg, state, key, "writer",
                 writer_prompt(num, cfg["summary_template_sections"],
                               guidelines["summary"], bug_section, is_bug,
-                              note),
+                              note, files=files),
                 workdir,
                 allow=("read", f"write({draft_path})"), deny=("shell",),
                 attempt=attempt)
@@ -935,7 +1015,8 @@ def process_item(cfg, state, num: int) -> None:
         note = ""
         fixed = False
         for attempt in range(1, retries + 2):
-            res = call_role(cfg, state, key, "fixer", fixer_prompt(note),
+            res = call_role(cfg, state, key, "fixer",
+                            fixer_prompt(note, files=files),
                             workdir,
                             allow=("read", f"write({final_path})"), deny=("shell",),
                             attempt=attempt)
