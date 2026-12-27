@@ -107,18 +107,22 @@ def is_newer(remote_updated_at, local_at: datetime | None) -> bool:
 
 
 def compute_stale(runs_dir: str, state_items: dict,
-                  remote_updated: dict, target: dict | None = None) -> dict:
+                  remote_updated: dict, target: dict | None = None,
+                  artifact_done=()) -> dict:
     """完了済み（done）件について更新ありを判定し、stale.json の内容を返す。
 
     remote_updated は {issue番号(int|str): updated_at 文字列}。GitHub 一覧に
     無い完了済み件（マイルストーンから外れた等）は判定しない。
+    artifact_done は、state.json に done の記録は無いが成果物（final.md）から
+    完了と判定した件の番号（#47）。これも完了済みとして判定対象に含める。
     """
     remote = {str(k): v for k, v in remote_updated.items()}
     stale: dict = {}
     checked = 0
-    for key, rec in (state_items or {}).items():
-        if not (isinstance(rec, dict) and rec.get("status") == "done"):
-            continue
+    done_keys = [str(k) for k, rec in (state_items or {}).items()
+                 if isinstance(rec, dict) and rec.get("status") == "done"]
+    done_keys += [str(n) for n in artifact_done if str(n) not in done_keys]
+    for key in done_keys:
         if str(key) not in remote:
             continue
         basis = local_basis(os.path.join(runs_dir, str(key)))
