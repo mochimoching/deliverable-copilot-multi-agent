@@ -1,0 +1,60 @@
+Issue #5519: `DelimitedLineTokenizer` throws `StringIndexOutOfBoundsException` when a field is a single quote character
+Reference: PR #5522 (2026-09-03T12:57:46Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5522
+
+--- Diff ---
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/transform/DelimitedLineTokenizer.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/transform/DelimitedLineTokenizer.java
+index fe1c6f7c79..ff01f08610 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/transform/DelimitedLineTokenizer.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/transform/DelimitedLineTokenizer.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2023 the original author or authors.
++ * Copyright 2006-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -218,8 +218,7 @@ private String substringWithTrimmedWhitespaceAndQuotesIfQuotesPresent(String lin
+ 
+ 		String value;
+ 
+-		if ((line.length() >= 2) && isQuoteCharacter(line.charAt(start))
+-				&& isQuoteCharacter(line.charAt(start + len - 1))) {
++		if ((len >= 2) && isQuoteCharacter(line.charAt(start)) && isQuoteCharacter(line.charAt(start + len - 1))) {
+ 			int beginIndex = start + 1;
+ 			int endIndex = len - 2;
+ 			value = line.substring(beginIndex, beginIndex + endIndex);
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/transform/DelimitedLineTokenizerTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/transform/DelimitedLineTokenizerTests.java
+index 318a55ef73..eaeb28c3db 100644
+--- a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/transform/DelimitedLineTokenizerTests.java
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/transform/DelimitedLineTokenizerTests.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2023 the original author or authors.
++ * Copyright 2006-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -245,6 +245,21 @@ void testTokenizeWithUnclosedQuotes() {
+ 		assertEquals("c", line.readString(2));
+ 	}
+ 
++	@Test
++	void testTokenizeWithLoneQuoteCharacterField() {
++		FieldSet line = tokenizer.tokenize("a,\"");
++		assertEquals(2, line.getFieldCount());
++		assertEquals("a", line.readString(0));
++		assertEquals("\"", line.readString(1));
++	}
++
++	@Test
++	void testTokenizeWithLoneQuoteCharacterLine() {
++		FieldSet line = tokenizer.tokenize("\"");
++		assertEquals(1, line.getFieldCount());
++		assertEquals("\"", line.readString(0));
++	}
++
+ 	@Test
+ 	void testTokenizeWithSpaceInField() {
+ 		FieldSet line = tokenizer.tokenize("a,b ,c");
+

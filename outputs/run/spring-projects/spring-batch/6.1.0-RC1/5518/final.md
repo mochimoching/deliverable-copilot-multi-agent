@@ -1,3 +1,5 @@
+*このドキュメントは生成AI(GitHub Copilot / Claude Sonnet 5.5)によって2026年12月27日に生成されました。*
+
 ## 課題概要
 
 固定長ファイルを読み込む `FixedLengthTokenizer` で、オープンエンドの範囲（上限のない `Range`、例: `new Range(1)`）を指定しているのに、strictモード（デフォルト）で長い行が `IncorrectLineLengthException` により拒否されるバグです（[#5518](https://github.com/spring-projects/spring-batch/issues/5518)）。
