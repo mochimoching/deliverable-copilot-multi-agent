@@ -16,6 +16,7 @@
 | `fetcher.py` | GitHub からの issue 取得。同梱の `github_client.py` で取得し、`inputs/` に保存する |
 | `github_client.py` | GitHub API クライアント（標準ライブラリのみ）。認証は環境変数 `GITHUB_TOKEN` が本線（後述） |
 | `copilot_runner.py` | Copilot CLI 呼び出しと JSONL 解析（最終応答・credits・tokens の分離） |
+| `webui.py` | 要約状況確認・実行指示 Web UI（標準ライブラリのみ、127.0.0.1 専用）。一覧・成果物参照・未要約／失敗の選択実行。実行は `harness.py --items ...` を子プロセスで起動する（後述） |
 | `validate.py` | 決定的検証8項目（JSONスキーマ、必須セクション、見出し前混入ガード、識別子、計画契約、権限逸脱ほか）＋翻訳検証＋後処理（AI明示・#参照リンク化） |
 | `guidelines/` | 役割の基準になるガイドライン3本（TRANSLATION／SUMMARY／REVIEW）。同梱 |
 | `config.json` | モデル固定（claude-sonnet-5.5）、予算 warn 300 / stop 600、入力閾値、必須セクション、取得設定（`fetch`）、ガイドラインの場所（`guidelines_dir`、既定は同梱の `guidelines`）等 |
@@ -59,6 +60,18 @@ python3 harness.py --fetch-only --fetch-numbers 5158,5570  # 番号指定で取�
 python3 harness.py --backfill-translate  # done 済みの件に翻訳だけ補完
 python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
 ```
+
+### Web UI（webui.py）
+
+```bash
+cd harness
+python3 webui.py               # http://127.0.0.1:8765/ （ポートは config.json の webui_port）
+python3 webui.py --port 8780   # ポートを変える場合。停止は Ctrl+C
+```
+
+設計は `../docs/webui-design.md`。前提（`GITHUB_TOKEN`）、画面でできること、
+切り分けは `../docs/setup-guide.md` の「共通：Web UI」と切り分け表を参照。
+Web UI からの実行のハーネス出力は保存先直下の `webui-run.log` に追記されます。
 
 ## 取得工程（fetcher.py）
 

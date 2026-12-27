@@ -4,7 +4,7 @@
 
 ## 共通：構成要素・必要なもの・事前確認
 - エージェント定義5ファイル：`.github/agents/` の translator（全文翻訳のみ）／planner（計画のみ、読み取り・検索だけ）／writer（計画に沿った実装・執筆）／reviewer（JSON の修正指示だけ、読み取り・検索だけ）／fixer（レビューJSONの範囲だけ修正）
-- ハーネス一式：`harness/`（harness.py／fetcher.py／github_client.py／copilot_runner.py／validate.py／config.json／guidelines/）
+- ハーネス一式：`harness/`（harness.py／fetcher.py／github_client.py／copilot_runner.py／validate.py／webui.py／config.json／guidelines/）
 - 必要なもの：Copilot シート付き GitHub アカウント、VS Code、Copilot CLI、Python 3、Git（npm 導入時は Node.js も）
 - 事前確認：対象アカウントでログインでき対象リポジトリにアクセスできる／Copilot シートが割り当てられている（VS Code で応答すればよい）／CLI がプラン・組織ポリシーで有効
 - AI Credits の上限と課金方針を確認する。月枠を使い切っても自動で止まらない場合がある。実行中は消費を記録し、減りが速ければ管理者・組織へ相談する
@@ -47,6 +47,12 @@ cd harness
 python3 harness.py --limit 2
 ```
 - 実行は小規模（`--limit 2`）から。検証8項目と再開（done スキップ）を確認してから件数を広げる。バッチごとに消費合計を記録する
+- **5. Web UI の起動（任意）**：`GITHUB_TOKEN` を設定したのと同じターミナルで起動し、表示された URL をブラウザで開く。内容は「共通：Web UI」参照
+```bash
+cd harness
+python3 webui.py              # 既定ポート（config.json の webui_port、既定 8765）
+python3 webui.py --port 8780  # ポートを変える場合
+```
 
 ## Windows 手順
 - **1. エージェント定義の配置**：対象リポジトリに `.github\agents\` を作り、定義5ファイルをコピーする
@@ -72,6 +78,23 @@ cd harness
 python harness.py --limit 2
 ```
 - 実行は小規模（`--limit 2`）から。検証8項目と再開（done スキップ）を確認してから件数を広げる。バッチごとに消費合計を記録する
+- **5. Web UI の起動（任意）**：`$env:GITHUB_TOKEN` を設定したのと同じ PowerShell で起動し、表示された URL をブラウザで開く。内容は「共通：Web UI」参照
+```powershell
+cd harness
+python webui.py              # 既定ポート（config.json の webui_port、既定 8765）
+python webui.py --port 8780  # ポートを変える場合
+```
+
+## 共通：Web UI（要約状況確認・実行指示）
+- 起動は各 OS 手順5。ブラウザで `http://127.0.0.1:8765/` を開く（ポートは `config.json` の `webui_port`、`--port` 指定時はその値。起動時に URL が表示される）。停止は起動したターミナルで Ctrl+C
+- 前提：実行指示から要約を回す場合は、取得用 `GITHUB_TOKEN` を起動するターミナルで設定しておく（Web UI が起動するハーネスに環境変数が引き継がれる）。一覧・成果物参照だけなら不要
+- ローカル限定：`127.0.0.1` にのみバインドし、他の PC からは開けない。認証は無いので外部公開しない
+- できること：issue 一覧と状態（完了／失敗／未要約／実行中、途中段階、verdict、消費 credits）の確認、状態での絞り込み
+- できること：成果物（final.md／translated.md／review.json／plan.md／draft.md）を生テキストで参照
+- できること：未要約・失敗の件を選んで要約を実行。実行前に確認ダイアログで件数と概算 credits（予算ガード超過の警告つき）を確認し、「実行する」を押すまで何も起動しない。失敗件を含む場合は自動で `--reset-failed` 付きの再実行になる
+- 実行中は進捗（対象、完了した役割、今回の消費、経過時間）とログ末尾を表示する。同時に実行できるのは1つまで。予算ガード（warn／stop）はハーネス側で従来どおり効く
+- 制約：画面からのキャンセルは無い（止める場合はターミナル側でプロセスを止める）。ターミナルから直接起動したハーネスの「実行中」は検出できないので、同時に両方から実行しない
+- 成果物の別タブ表示・Markdown プレビュー等は次版で検討中（未実装）
 
 ## 共通：運用ルール
 - planner／reviewer に編集ツールを与えない。「書く側と見る側」の分離をツール権限で担保する
@@ -92,6 +115,9 @@ python harness.py --limit 2
 | 事前確認で「Classic Personal Access Tokens (ghp_) are not supported by Copilot」 | 取得用 GITHUB_TOKEN が CLI に渡り、保存済みログインより優先されたため。修正版では CLI 起動時に自動で除外される。旧版の回避策：`--fetch-only` で取得後に環境変数 GITHUB_TOKEN を外して実行する |
 | UnicodeDecodeError（'cp932' codec can't decode） | 日本語 Windows で CLI 出力を cp932 復号していたため。修正版で UTF-8 指定に解消。旧版の回避策：環境変数 PYTHONUTF8=1 を設定して実行する |
 | Windows で役割がファイルを作成せず短い返答で終わる／ログが JSON でなくプレーンテキスト | 旧版がプロンプトをコマンドライン引数（-p）で渡しており、npm シム（copilot.cmd）経由の cmd.exe 解析で長大な引数が壊れ、後続オプションまで巻き込まれたため。修正版ではプロンプトを標準入力で渡して解消 |
+| Web UI が「ポート <番号> で起動できませんでした」で起動しない | ポートが他のプロセスで使用中。`--port <番号>` で別ポートを指定するか、config.json の `webui_port` を変更する |
+| Web UI で状態が途中段階（例：未要約・レビュー済み）のまま止まって見える | 実行が途中で終わった件。選択して再実行すればその段階から再開して完了できる。済んだ役割は呼び直さないので、残りの役割が無ければ消費は事前確認分のみ（fixer 等が残っていればその分も消費） |
+| Web UI からの実行が失敗した／止まった | 保存先フォルダ（state.json と同じ場所）の `webui-run.log` にハーネスの出力が残るので、まずそこを見る。画面のログ末尾にも表示される。件の成果物や状態を削除する前に必ずログを確認する |
 
 ## 共通：チェックリスト
 - [ ] 対象アカウントでログイン・対象リポジトリへアクセスできる
