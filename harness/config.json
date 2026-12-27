@@ -1,17 +1,24 @@
 {
  "agents_dir": null,
  "backend": "copilot",
- "budget_stop_credits": 600,
- "budget_stop_usd": 30,
- "budget_warn_credits": 300,
- "budget_warn_usd": 15,
+ "backends": {
+  "copilot": {
+   "bin": "copilot",
+   "model": "claude-sonnet-5.5",
+   "budget_warn": 300,
+   "budget_stop": 600
+  },
+  "claude": {
+   "bin": "claude",
+   "model": "claude-sonnet-5-5",
+   "budget_warn": 15,
+   "budget_stop": 30,
+   "role_prompt": "auto",
+   "extra_args": []
+  }
+ },
  "bug_section": "バグの発生タイミング",
  "call_timeout_sec": 900,
- "claude_bin": "claude",
- "claude_extra_args": [],
- "claude_model": "claude-sonnet-5-5",
- "claude_role_prompt": "auto",
- "copilot_bin": "copilot",
  "diff_change_warn_ratio": 0.6,
  "diff_max_chars": 60000,
  "exclude_issues": [],
@@ -32,7 +39,6 @@
  "guidelines_dir": "guidelines",
  "input_base": null,
  "input_warn_chars": 45000,
- "model": "claude-sonnet-5.5",
  "plantuml_jar": null,
  "plantuml_java": "java",
  "required_sections": [
