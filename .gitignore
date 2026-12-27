@@ -34,6 +34,7 @@ harness/runs-*/
 outputs/run/**/logs/
 outputs/run/**/state.json
 outputs/run/**/run-log.jsonl
+outputs/run/**/webui-run.log
 # 生ログ（Copilot CLI の JSONL 出力）
 **/logs/
 stdout-*.jsonl
