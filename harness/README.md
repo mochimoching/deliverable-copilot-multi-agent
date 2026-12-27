@@ -57,6 +57,8 @@ python3 harness.py              # 残件をすべて実行（必要なら取得�
 python3 harness.py --items 5158,5514   # 件を指定
 python3 harness.py --fetch-only        # GitHub からの取得だけを行う
 python3 harness.py --fetch-only --fetch-numbers 5158,5570  # 番号指定で取得
+python3 harness.py --fetch-only --check-updates  # 取得＋完了済み件の更新チェック（stale.json に記録）
+python3 harness.py --force-items 5158  # 指定件を再取得し、成果物を上書きして翻訳から再実行
 python3 harness.py --backfill-translate  # done 済みの件に翻訳だけ補完
 python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
 ```

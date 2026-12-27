@@ -28,6 +28,8 @@ harness/runs/ にフォールバックする。--runs-dir の明示指定は上�
     python3 harness.py --backfill-translate  # done 済みの件に翻訳だけ補完
     python3 harness.py --retranslate-titles  # タイトルが未訳の件だけ翻訳を再実行
     python3 harness.py --runs-dir runs-e2e   # 保存先を明示指定して実行（実験用）
+    python3 harness.py --fetch-only --check-updates  # 取得＋完了済み件の更新チェック
+    python3 harness.py --force-items 5158  # 完了済みの件を再取得して最初から再実行
 """
 from __future__ import annotations
 
@@ -45,6 +47,7 @@ sys.path.insert(0, HERE)
 
 import validate as V  # noqa: E402
 import fetcher  # noqa: E402
+import stale as S  # noqa: E402
 from copilot_runner import run_copilot  # noqa: E402
 
 REPO_ROOT = os.path.dirname(HERE)
@@ -55,6 +58,13 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 
 READ_ONLY_ALLOW = ("read",)
 READ_ONLY_DENY = ("shell", "write")
+
+# --force-items で削除して作り直す成果物フォルダ内のファイル（logs/ は残す）
+RERUN_FILES = ("input_issue.md", "input_diff.txt", S.INPUT_META_NAME,
+               "translated.md", "plan.md", "draft.md", "review.json",
+               "final.md")
+# Web UI が取得結果を読み取るための機械可読な結果行の接頭辞
+FETCH_RESULT_PREFIX = "@@FETCH_RESULT "
 
 
 def now_iso() -> str:
@@ -557,6 +567,15 @@ def process_item(cfg, state, num: int) -> None:
     issue_dst = os.path.join(workdir, "input_issue.md")
     if not os.path.exists(issue_dst):
         shutil.copyfile(issue_src, issue_dst)
+        # 取得時の GitHub updated_at を成果物フォルダにも残す（更新チェックの
+        # 基準。#43）。自前取得モードで記録がある場合のみ
+        if not cfg.get("input_base"):
+            meta = fetcher.read_meta(cfg, num)
+            if meta and meta.get("updated_at"):
+                S.write_input_meta(workdir, {
+                    "number": num, "updated_at": meta["updated_at"],
+                    "fetched_at": meta.get("fetched_at"),
+                    "copied_at": now_iso()})
     diff_text = None
     if os.path.exists(diff_src):
         with open(diff_src, encoding="utf-8") as f:
@@ -839,6 +858,143 @@ def process_item(cfg, state, num: int) -> None:
           f"issues={rec.get('review_issues')}, credits={rec['credits_total']:.2f})")
 
 
+# ---------------------------------------------------------------- force rerun (#43)
+def reset_for_rerun(state, num: int) -> dict:
+    """--force-items の対象件を、最初から（翻訳から）やり直せる状態にする。
+
+    成果物フォルダの入力・成果物（RERUN_FILES）を削除し、state の件の記録を
+    pending に初期化する。logs/ は残す（同名ファイルは新しい実行で上書き）。
+    役割ごとの credits・秒数は、run-log と突き合わせる検証6のため累積を
+    引き継ぎ（ok は False に戻す）、直前の結果は rerun_history に残す。
+    戻り値: 新しい件の記録。
+    """
+    key = str(num)
+    workdir = os.path.join(RUNS_DIR, key)
+    old = state["items"].get(key)
+    old = old if isinstance(old, dict) else {}
+    history = list(old.get("rerun_history") or [])
+    history.append({
+        "at": now_iso(), "reason": "force-items",
+        "previous_status": old.get("status"),
+        "previous_verdict": old.get("verdict"),
+        "previous_credits_total": old.get("credits_total"),
+        "previous_finished": old.get("finished"),
+    })
+    roles = {}
+    for role, r in (old.get("roles") or {}).items():
+        if isinstance(r, dict):
+            roles[role] = {"ok": False,
+                           "credits": float(r.get("credits", 0.0) or 0.0),
+                           "seconds": float(r.get("seconds", 0.0) or 0.0),
+                           "attempts": 0, "error": None}
+    rec = {
+        "status": "pending", "roles": roles,
+        "credits_total": round(sum(r["credits"] for r in roles.values()), 4),
+        "verdict": None, "validation": {}, "failure": None, "warnings": [],
+        "rerun_history": history[-20:],
+    }
+    for name in RERUN_FILES:
+        path = os.path.join(workdir, name)
+        if os.path.isfile(path):
+            os.remove(path)
+    state["items"][key] = rec
+    save_state(state)
+    return rec
+
+
+class FetchFailed(Exception):
+    """--force-items の再取得に失敗した（件は元のまま残す）。"""
+
+
+def prepare_forced_item(cfg, state, num: int) -> None:
+    """強制再実行の準備：再取得（force）→ 状態初期化 → stale.json から除去。
+
+    再取得に失敗したら FetchFailed を送出し、成果物・状態には触れない。
+    """
+    try:
+        res = fetcher.fetch_missing(cfg, force=True, numbers=[num])
+    except Exception as e:
+        raise FetchFailed(str(e)[:300])
+    if res["errors"] or num not in res["fetched"]:
+        raise FetchFailed(str(res["errors"])[:300])
+    reset_for_rerun(state, num)
+    try:
+        S.clear_stale(RUNS_DIR, [num])
+    except Exception as e:  # 表示用の記録なので実行は止めない
+        print(f"    [warn] stale.json を更新できませんでした: {e}")
+    print("    再取得・状態初期化済み（翻訳から再実行します）")
+
+
+def run_fetch_only(cfg, args) -> int:
+    """--fetch-only（＋ --check-updates）の本体。
+
+    最後に Web UI 向けの結果行（FETCH_RESULT_PREFIX + JSON）を1行出す。
+    更新チェックの失敗は警告として扱い、取得自体の成否（終了コード）には
+    影響させない。
+    """
+    numbers = ([int(x) for x in args.fetch_numbers.split(",")]
+               if args.fetch_numbers else None)
+    summary = {"ok": False, "targets": 0, "fetched": [], "skipped": 0,
+               "errors": [], "error": None, "update_check": None}
+    if args.check_updates and numbers:
+        msg = "--check-updates は --fetch-numbers と同時に使えません（一覧取得が必要なため）"
+        print(msg)
+        summary["error"] = msg
+        print(FETCH_RESULT_PREFIX + json.dumps(summary, ensure_ascii=False))
+        return 2
+    try:
+        res = fetcher.fetch_missing(cfg, force=args.force_fetch,
+                                    numbers=numbers)
+    except Exception as e:  # 一覧取得の失敗（トークン未設定・認証エラー等）
+        msg = f"GitHub からの取得に失敗しました: {str(e)[:300]}"
+        print(msg)
+        summary["error"] = msg
+        print(FETCH_RESULT_PREFIX + json.dumps(summary, ensure_ascii=False))
+        return 2
+    print(f"取得のみ実行: 対象 {len(res['targets'])} 件 / "
+          f"取得 {len(res['fetched'])} 件 {res['fetched']} / "
+          f"スキップ（取得済み） {len(res['skipped'])} 件 / "
+          f"エラー {len(res['errors'])} 件 {res['errors']}")
+    print(f"保存先: {res['dir']}")
+    summary.update({"ok": not res["errors"], "targets": len(res["targets"]),
+                    "fetched": res["fetched"], "skipped": len(res["skipped"]),
+                    "errors": res["errors"]})
+    if args.check_updates:
+        uc = {"ok": False, "stale": [], "checked_done": 0, "warning": None}
+        try:
+            state = load_state(cfg)
+            fetch_cfg = cfg.get("fetch") or {}
+            data = S.compute_stale(
+                RUNS_DIR, state.get("items") or {}, res["remote_updated"],
+                target={k: fetch_cfg.get(k)
+                        for k in ("owner", "repo", "milestone")})
+            S.save_stale(RUNS_DIR, data)
+            uc.update({"ok": True, "stale": [int(k) for k in data["stale"]],
+                       "checked_done": data["checked_done"],
+                       "checked_at": data["checked_at"]})
+            print(f"更新チェック: 完了済み {data['checked_done']} 件を確認 / "
+                  f"更新あり {len(data['stale'])} 件 {uc['stale']}")
+        except Exception as e:
+            uc["warning"] = ("更新チェックに失敗しました（取得は完了しています）: "
+                             f"{str(e)[:300]}")
+            print(f"[warn] {uc['warning']}")
+        summary["update_check"] = uc
+    print(FETCH_RESULT_PREFIX + json.dumps(summary, ensure_ascii=False))
+    return 2 if res["errors"] else 0
+
+
+def parse_numbers(text: str | None, flag: str) -> list[int]:
+    if not text:
+        return []
+    try:
+        nums = [int(x) for x in text.split(",") if x.strip()]
+    except ValueError:
+        nums = []
+    if not nums or any(n <= 0 for n in nums):
+        raise SystemExit(f"{flag} は issue 番号をカンマ区切りで指定してください")
+    return nums
+
+
 # ---------------------------------------------------------------- preflight / backfill
 def run_preflight(cfg) -> bool:
     """最小の実呼び出しでログイン疎通を確認する。消費は run-log に残す。"""
@@ -1021,6 +1177,12 @@ def main() -> int:
                     help="既存の件に翻訳だけを補完する")
     ap.add_argument("--retranslate-titles", action="store_true",
                     help="タイトルが未訳の件だけ翻訳を再実行する")
+    ap.add_argument("--check-updates", action="store_true",
+                    help="--fetch-only と併用。完了済み件の GitHub 側更新を"
+                         "確認し、保存先の stale.json に記録する")
+    ap.add_argument("--force-items", type=str, default=None,
+                    help="指定した件（完了済みを含む）を再取得し、状態を初期化して"
+                         "翻訳から再実行する（成果物は上書き。カンマ区切り）")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -1033,17 +1195,22 @@ def main() -> int:
     LOG_PATH = os.path.join(RUNS_DIR, "run-log.jsonl")
     os.makedirs(RUNS_DIR, exist_ok=True)
 
+    if args.check_updates and not args.fetch_only:
+        print("--check-updates は --fetch-only と併用してください")
+        return 2
+    force_items = parse_numbers(args.force_items, "--force-items")
+    if force_items and (args.fetch_only or args.status or args.backfill_translate
+                        or args.retranslate_titles):
+        print("--force-items は通常実行（--items と併用可）でのみ使えます")
+        return 2
+    if force_items and (cfg.get("input_base")
+                        or not cfg.get("fetch", {}).get("enabled")):
+        print("--force-items は自前取得モード（input_base が null かつ "
+              "fetch.enabled が true）でのみ使えます（再取得が必要なため）")
+        return 2
+
     if args.fetch_only:
-        numbers = ([int(x) for x in args.fetch_numbers.split(",")]
-                   if args.fetch_numbers else None)
-        res = fetcher.fetch_missing(cfg, force=args.force_fetch,
-                                    numbers=numbers)
-        print(f"取得のみ実行: 対象 {len(res['targets'])} 件 / "
-              f"取得 {len(res['fetched'])} 件 {res['fetched']} / "
-              f"スキップ（取得済み） {len(res['skipped'])} 件 / "
-              f"エラー {len(res['errors'])} 件 {res['errors']}")
-        print(f"保存先: {res['dir']}")
-        return 2 if res["errors"] else 0
+        return run_fetch_only(cfg, args)
 
     state = load_state(cfg)
 
@@ -1065,7 +1232,8 @@ def main() -> int:
     if (not args.status and not cfg.get("input_base")
             and cfg.get("fetch", {}).get("enabled")):
         numbers = ([int(x) for x in args.items.split(",")]
-                   if args.items else None)
+                   if args.items else [])
+        numbers += [n for n in force_items if n not in numbers]
         res = fetcher.fetch_missing(cfg, force=args.force_fetch,
                                     numbers=numbers)
         print(f"取得: 対象 {len(res['targets'])} 件 / 取得 {len(res['fetched'])} 件 / "
@@ -1105,9 +1273,19 @@ def main() -> int:
     targets = all_items
     if args.items:
         targets = [int(x) for x in args.items.split(",")]
+    elif force_items:
+        # --force-items だけを指定した場合は、その件だけを対象にする
+        targets = []
+    for n in force_items:
+        if n not in targets:
+            targets.append(n)
+    forced = set(force_items)
     todo = []
     for n in targets:
         st = state["items"].get(str(n), {}).get("status", "pending")
+        if n in forced:
+            todo.append(n)
+            continue
         if st == "done":
             continue
         if st == "failed":
@@ -1121,6 +1299,9 @@ def main() -> int:
                      if state["items"].get(str(n), {}).get("status") == "done")
     print(f"対象 {len(all_items)} 件 / 完了済み {done_count} 件 / "
           f"今回の実行対象 {len(todo)} 件: {todo}")
+    if forced:
+        print("強制再実行（再取得→状態初期化→翻訳から。成果物は上書き）: "
+              f"{[n for n in todo if n in forced]}")
     print(f"開始時点の累積クレジット: {log_total_credits():.2f} "
           f"(warn {cfg['budget_warn_credits']} / stop {cfg['budget_stop_credits']})")
     if not todo:
@@ -1147,6 +1328,15 @@ def main() -> int:
                   f"{cfg['budget_warn_credits']} を超えました。続行します。")
         print(f"[{i}/{len(todo)}] issue #{num} "
               f"(累積 {total:.2f} credits)")
+        if num in forced:
+            # 事前確認・予算ガードを通った後、この件に入る直前に再取得と
+            # 初期化を行う（途中で止まった場合、未着手の件は元のまま残る）
+            try:
+                prepare_forced_item(cfg, state, num)
+            except FetchFailed as e:
+                print(f"    再取得に失敗したため停止します（#{num} は元のまま）: {e}")
+                save_state(state)
+                return 2
         try:
             process_item(cfg, state, num)
         except FatalRun as e:

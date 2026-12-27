@@ -23,9 +23,17 @@ DOMPurify（GET /vendor/dompurify.min.js）でサニタイズしてから表示�
 場合のみ有効。ローカルの PlantUML jar を SANDBOX プロファイルで起動）で
 SVG 化し、img の data URI として表示する。未設定時はコードブロックのまま。
 
+#43：POST /api/fetch で取得のみ（harness.py --fetch-only --check-updates）を
+子プロセスで起動する。実行制御（CSRF トークン・同時実行1つ・進捗ポーリング・
+ログ）は要約実行と共通で、取得と要約は同時に走らない。更新チェックの結果は
+子プロセス（ハーネス）が保存先の stale.json に書き、一覧 API はそれを読む
+だけ（ページ表示のたびに GitHub API は呼ばない）。「更新あり」の完了済み件は
+要約実行で選べ、選んだ件は --force-items（再取得して翻訳から再実行）になる。
+
 検証用の差し替え口：環境変数 WEBUI_HARNESS_SCRIPT に Python スクリプトの
 パスを指定して起動すると、harness.py の代わりにそのスクリプトを同じ引数で
-起動する（モック検証用。未設定時は通常どおり harness.py）。
+起動する（モック検証用。未設定時は通常どおり harness.py）。取得も同じ
+差し替え口を使う。
 """
 from __future__ import annotations
 
@@ -49,7 +57,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import fetcher  # noqa: E402
+import github_client  # noqa: E402
 import harness as H  # noqa: E402
+import stale as S  # noqa: E402
 
 DEFAULT_PORT = 8765
 ARTIFACT_NAMES = ("final.md", "translated.md", "plan.md",
@@ -94,6 +104,11 @@ EXIT_MESSAGES = {
     2: "エラーで停止しました（取得エラー・事前確認失敗・致命的エラー等。ログ末尾を確認してください）",
     3: "予算ガード（stop）により停止しました。残りの件は未要約のままです",
     130: "中断されました（状態は保存済み）",
+}
+FETCH_EXIT_MESSAGES = {
+    0: "取得が完了しました",
+    2: "取得でエラーが発生しました（理由は下記・ログ末尾を確認してください）",
+    130: "取得が中断されました",
 }
 # 画面・API に出さない環境変数（ログ末尾表示時に値を伏せる）
 SECRET_ENV_NAMES = ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN")
@@ -407,6 +422,12 @@ def collect_payload(cfg: dict) -> dict:
         except OSError as e:
             warnings.append(f"run-log.jsonl を読めませんでした: {e}")
 
+    # 更新チェックの結果（#43）。無い・壊れている場合は全件「更新なし」
+    stale_data, stale_warning = S.load_stale(runs_dir)
+    if stale_warning:
+        warnings.append(stale_warning)
+    stale_map = stale_data["stale"] if stale_data else {}
+
     url_base = issue_url_base(cfg)
     issues = []
     for num in numbers:
@@ -425,6 +446,7 @@ def collect_payload(cfg: dict) -> dict:
             os.path.join(input_base, "issues", f"issue_{num}.md"),
         ])
         credits = rec.get("credits_total") if isinstance(rec, dict) else None
+        is_stale, remote_updated_at = _stale_for(stale_map, num, status, workdir)
         issues.append({
             "number": num,
             "title": title,
@@ -438,6 +460,8 @@ def collect_payload(cfg: dict) -> dict:
             "verdict": rec.get("verdict") if isinstance(rec, dict) else None,
             "credits": credits if isinstance(credits, (int, float)) else None,
             "failure_reason": _failure_reason(rec) if status == "failed" else None,
+            "stale": is_stale,
+            "remote_updated_at": remote_updated_at,
             "artifacts": {
                 name: os.path.isfile(os.path.join(workdir, name))
                 for name in ARTIFACT_NAMES
@@ -455,9 +479,59 @@ def collect_payload(cfg: dict) -> dict:
         "budget_warn_credits": cfg.get("budget_warn_credits"),
         "budget_stop_credits": cfg.get("budget_stop_credits"),
         "estimate": estimate_basis(issues),
+        "update_check": ({
+            "checked_at": stale_data.get("checked_at"),
+            "stale_count": sum(1 for i in issues if i["stale"]),
+        } if stale_data else None),
+        "fetch_available": fetch_unavailable_reason(cfg) is None,
         "warnings": warnings,
         "issues": issues,
     }
+
+
+def _stale_for(stale_map: dict, num: int, status: str,
+               workdir: str) -> tuple[bool, str | None]:
+    """一覧の1件について (更新ありか, GitHub 側 updated_at) を返す。
+
+    更新ありは完了済み（done）件だけ。stale.json の記録に加えて、手元の
+    基準（input_meta.json／input_issue.md の mtime）と表示時にも突き合わせ、
+    再実行等で手元が新しくなった件は更新なしとする（stale.json の消し漏れ
+    があっても表示が残らないようにするため。GitHub API は呼ばない）。
+    """
+    entry = stale_map.get(str(num))
+    if status != "done" or not isinstance(entry, dict):
+        return False, None
+    remote = entry.get("remote_updated_at")
+    if S.parse_time(remote) is None:
+        return False, None
+    basis = S.local_basis(workdir)
+    if basis is not None and not S.is_newer(remote, basis[0]):
+        return False, None
+    return True, remote
+
+
+def github_auth_available() -> bool:
+    """取得に使う GitHub 認証が使えそうか（値は見ない・出さない）。
+
+    github_client と同じ順で、環境変数 GITHUB_TOKEN、無ければ Muse 環境専用の
+    フォールバック（dynamic_credentials のフォルダがあるか）を見る。
+    """
+    if os.environ.get("GITHUB_TOKEN"):
+        return True
+    return os.path.isdir(github_client._DC_DIR)
+
+
+def fetch_unavailable_reason(cfg: dict) -> str | None:
+    """Web UI から取得（再取得）できない理由。できるなら None。"""
+    if cfg.get("input_base"):
+        return ("config.json の input_base が指定されている（外部で取得済みの"
+                "入力を使う設定）ため、取得はできません")
+    fetch = cfg.get("fetch")
+    if not isinstance(fetch, dict) or not all(
+            isinstance(fetch.get(k), str) and fetch.get(k)
+            for k in ("owner", "repo", "milestone", "state")):
+        return "config.json の fetch に owner / repo / milestone / state を設定してください"
+    return None
 
 
 def estimate_basis(issues: list[dict]) -> dict:
@@ -491,8 +565,12 @@ class RunError(Exception):
         self.message = message
 
 
-def parse_run_request(body: bytes) -> tuple[list[int], bool | None]:
-    """POST /api/run の本文を検証する（形式のみ。母集合との照合は別）。"""
+def parse_run_request(body: bytes) -> tuple[list[int], bool | None, bool]:
+    """POST /api/run の本文を検証する（形式のみ。母集合との照合は別）。
+
+    戻り値: (番号, reset_failed, rerun_stale)。rerun_stale は「更新ありの
+    完了済み件を、成果物を上書きして再実行する」ことへの明示の同意（#43）。
+    """
     try:
         data = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -515,7 +593,10 @@ def parse_run_request(body: bytes) -> tuple[list[int], bool | None]:
     reset_failed = data.get("reset_failed")
     if reset_failed is not None and not isinstance(reset_failed, bool):
         raise RunError(400, "reset_failed は true / false で指定してください")
-    return numbers, reset_failed
+    rerun_stale = data.get("rerun_stale", False)
+    if not isinstance(rerun_stale, bool):
+        raise RunError(400, "rerun_stale は true / false で指定してください")
+    return numbers, reset_failed, rerun_stale
 
 
 def _redact(text: str) -> str:
@@ -586,8 +667,8 @@ class RunManager:
     def start(self, cfg: dict, body: bytes) -> dict:
         with self.lock:
             if self._active():
-                raise RunError(409, "実行中です。完了してから再度実行してください")
-            numbers, _requested_reset = parse_run_request(body)
+                raise RunError(409, self._busy_message())
+            numbers, _requested_reset, rerun_stale = parse_run_request(body)
             payload = collect_payload(cfg)
             by_num = {i["number"]: i for i in payload["issues"]}
             unknown = [n for n in numbers if n not in by_num]
@@ -595,76 +676,134 @@ class RunManager:
                 raise RunError(400, "一覧にない issue 番号です: "
                                + ", ".join(str(n) for n in unknown))
             done = [n for n in numbers if by_num[n]["status"] == "done"]
-            if done:
-                raise RunError(400, "完了済みの issue は実行できません: "
-                               + ", ".join(str(n) for n in done))
+            not_stale = [n for n in done if not by_num[n].get("stale")]
+            if not_stale:
+                raise RunError(400, "完了済み（更新なし）の issue は実行できません: "
+                               + ", ".join(str(n) for n in not_stale))
+            # 更新ありの完了済み件は、再取得して最初から再実行する（#43）。
+            # 成果物を上書きするため、本文での明示の同意を必須にする
+            force = done
+            if force and not rerun_stale:
+                raise RunError(400, "更新ありの完了済み件 "
+                               + ", ".join(str(n) for n in force)
+                               + " を含みます。成果物を上書きして再実行する場合は"
+                               " rerun_stale: true を指定してください")
+            if force:
+                reason = fetch_unavailable_reason(cfg)
+                if reason is None and not (cfg.get("fetch") or {}).get("enabled"):
+                    reason = "config.json の fetch.enabled が true ではありません"
+                if reason is None and not github_auth_available():
+                    reason = ("GITHUB_TOKEN が未設定です。再実行には issue の再取得が"
+                              "必要なため、Web UI を起動するターミナルで設定してください")
+                if reason:
+                    raise RunError(400, "更新あり件の再実行ができません: " + reason)
             # 失敗件を含む場合は、リクエストの reset_failed の有無によらず
             # --reset-failed を付ける（付けないとハーネスがスキップするため）。
             # 失敗件を含まない場合は付けない（他の失敗件まで戻さないため）。
             reset_failed = any(by_num[n]["status"] == "failed" for n in numbers)
             estimate = estimate_credits(payload["estimate"], len(numbers))
 
-            runs_dir = H.default_runs_dir(cfg)
-            os.makedirs(runs_dir, exist_ok=True)
-            log_path = os.path.join(runs_dir, RUN_LOG_NAME)
-            runlog_path = os.path.join(runs_dir, "run-log.jsonl")
             cmd = [sys.executable, self.script,
                    "--items", ",".join(str(n) for n in numbers)]
             if reset_failed:
                 cmd.append("--reset-failed")
-            # 環境変数は親から引き継ぐ（GITHUB_TOKEN は取得に必要。Copilot CLI
-            # への継承除外は copilot_runner 側で処理済み）。出力をログへ逐次
-            # 書かせるため、バッファリング無効と UTF-8 出力だけ追加する。
-            env = dict(os.environ)
-            env["PYTHONUNBUFFERED"] = "1"
-            env["PYTHONIOENCODING"] = "utf-8"
-            started_at = now_iso()
-            try:
-                logf = open(log_path, "ab")
-            except OSError as e:
-                raise RunError(500, f"ログファイルを開けませんでした: {e}")
-            try:
-                logf.write((f"\n===== webui run start {started_at} items="
-                            f"{','.join(str(n) for n in numbers)}"
-                            f"{' --reset-failed' if reset_failed else ''}"
-                            f"{' (差し替えスクリプト)' if self.overridden else ''}"
-                            " =====\n").encode("utf-8"))
-                logf.flush()
-                log_offset = logf.tell()
-                proc = subprocess.Popen(
-                    cmd, cwd=HERE, env=env, stdin=subprocess.DEVNULL,
-                    stdout=logf, stderr=subprocess.STDOUT, shell=False)
-            except OSError as e:
-                logf.close()
-                raise RunError(500, f"ハーネスを起動できませんでした: {e}")
-            self.info = {
+            if force:
+                cmd += ["--force-items", ",".join(str(n) for n in force)]
+            header = (f"webui run start {{started_at}} items="
+                      f"{','.join(str(n) for n in numbers)}"
+                      f"{' --reset-failed' if reset_failed else ''}"
+                      + (f" --force-items {','.join(str(n) for n in force)}"
+                         if force else ""))
+            info = self._launch(cfg, cmd, header, {
+                "kind": "run",
                 "items": numbers,
                 "reset_failed": reset_failed,
+                "force_items": force,
                 "estimate_credits": estimate,
-                "started_at": started_at,
-                "started_mono": time.monotonic(),
-                "finished_at": None,
-                "elapsed_sec": None,
-                "exit_code": None,
-                "pid": proc.pid,
-                "log_path": log_path,
-                "log_offset": log_offset,
-                "runlog_path": runlog_path,
-                "runlog_offset": _file_size(runlog_path),
-                "state_path": os.path.join(runs_dir, "state.json"),
-            }
-            threading.Thread(target=self._watch, args=(proc, logf, self.info),
-                             daemon=True).start()
-            return {"started": True, "items": numbers,
+            })
+            return {"started": True, "kind": "run", "items": numbers,
                     "reset_failed": reset_failed,
+                    "force_items": force,
                     "estimate_credits": estimate,
-                    "started_at": started_at}
+                    "started_at": info["started_at"]}
+
+    def start_fetch(self, cfg: dict) -> dict:
+        """取得のみ（--fetch-only --check-updates）を子プロセスで起動する（#43）。"""
+        with self.lock:
+            if self._active():
+                raise RunError(409, self._busy_message())
+            reason = fetch_unavailable_reason(cfg)
+            if reason:
+                raise RunError(400, "取得できません: " + reason)
+            if not github_auth_available():
+                raise RunError(400, "GITHUB_TOKEN が未設定です。Web UI を起動するターミナルで"
+                                    "環境変数 GITHUB_TOKEN を設定してから起動し直してください")
+            cmd = [sys.executable, self.script, "--fetch-only", "--check-updates"]
+            info = self._launch(cfg, cmd,
+                                "webui fetch start {started_at} --fetch-only --check-updates",
+                                {"kind": "fetch", "items": [], "reset_failed": False,
+                                 "force_items": [], "estimate_credits": 0.0})
+            return {"started": True, "kind": "fetch",
+                    "started_at": info["started_at"]}
+
+    def _busy_message(self) -> str:
+        if self.info and self.info.get("kind") == "fetch":
+            return "取得中です。完了してから再度実行してください"
+        return "実行中です。完了してから再度実行してください"
+
+    def _launch(self, cfg: dict, cmd: list[str], header: str, extra: dict) -> dict:
+        """子プロセスを起動して self.info を設定する（self.lock 保持中に呼ぶ）。"""
+        runs_dir = H.default_runs_dir(cfg)
+        os.makedirs(runs_dir, exist_ok=True)
+        log_path = os.path.join(runs_dir, RUN_LOG_NAME)
+        runlog_path = os.path.join(runs_dir, "run-log.jsonl")
+        # 環境変数は親から引き継ぐ（GITHUB_TOKEN は取得に必要。Copilot CLI
+        # への継承除外は copilot_runner 側で処理済み）。出力をログへ逐次
+        # 書かせるため、バッファリング無効と UTF-8 出力だけ追加する。
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        started_at = now_iso()
+        try:
+            logf = open(log_path, "ab")
+        except OSError as e:
+            raise RunError(500, f"ログファイルを開けませんでした: {e}")
+        try:
+            logf.write(("\n===== " + header.format(started_at=started_at)
+                        + (" (差し替えスクリプト)" if self.overridden else "")
+                        + " =====\n").encode("utf-8"))
+            logf.flush()
+            log_offset = logf.tell()
+            proc = subprocess.Popen(
+                cmd, cwd=HERE, env=env, stdin=subprocess.DEVNULL,
+                stdout=logf, stderr=subprocess.STDOUT, shell=False)
+        except OSError as e:
+            logf.close()
+            raise RunError(500, f"ハーネスを起動できませんでした: {e}")
+        self.info = dict(extra)
+        self.info.update({
+            "started_at": started_at,
+            "started_mono": time.monotonic(),
+            "finished_at": None,
+            "elapsed_sec": None,
+            "exit_code": None,
+            "pid": proc.pid,
+            "log_path": log_path,
+            "log_offset": log_offset,
+            "runlog_path": runlog_path,
+            "runlog_offset": _file_size(runlog_path),
+            "state_path": os.path.join(runs_dir, "state.json"),
+        })
+        threading.Thread(target=self._watch, args=(proc, logf, self.info),
+                         daemon=True).start()
+        return self.info
 
     def _watch(self, proc: subprocess.Popen, logf, info: dict) -> None:
         code = proc.wait()
         finished_at = now_iso()
         try:
-            logf.write((f"===== webui run end {finished_at} exit={code} =====\n")
+            kind = "fetch" if info.get("kind") == "fetch" else "run"
+            logf.write((f"===== webui {kind} end {finished_at} exit={code} =====\n")
                        .encode("utf-8"))
             logf.close()
         except OSError:
@@ -686,13 +825,19 @@ class RunManager:
         """実行中の対象を一覧上「実行中」にする（設計 §4）。"""
         with self.lock:
             info = dict(self.info) if self._active() else None
-        if info is None:
+        if info is None or info.get("kind") == "fetch":
             return
         current, processed, _ = self._progress(info)
         targets = set(info["items"])
+        forced = set(info.get("force_items") or [])
         for issue in payload["issues"]:
             n = issue["number"]
-            if n not in targets or issue["status"] == "done":
+            if n not in targets:
+                continue
+            # 完了済みは対象外。ただし強制再実行の件は、処理が終わるまでは
+            # （state 上まだ done でも）実行中として表示する
+            if issue["status"] == "done" and (
+                    n not in forced or (n in processed and n != current)):
                 continue
             if n == current or n not in processed:
                 issue["status"] = "running"
@@ -709,6 +854,8 @@ class RunManager:
                          "exit_code": None, "log_tail": ""})
             return base
         running = info["exit_code"] is None
+        if info.get("kind") == "fetch":
+            return self._fetch_status(base, info, running)
         current, _processed, text = self._progress(info)
         lines = text.splitlines()[-LOG_TAIL_LINES:]
         roles_done: list[str] = []
@@ -732,11 +879,13 @@ class RunManager:
             message = EXIT_MESSAGES.get(code, f"異常終了しました（終了コード {code}）")
             elapsed = info["elapsed_sec"]
         base.update({
+            "kind": "run",
             "running": running,
             "result": result,
             "message": message,
             "items": info["items"],
             "reset_failed": info["reset_failed"],
+            "force_items": info.get("force_items") or [],
             "estimate_credits": info["estimate_credits"],
             "started_at": info["started_at"],
             "finished_at": info["finished_at"],
@@ -751,6 +900,54 @@ class RunManager:
                                                  info["runlog_offset"]),
             "log_file": RUN_LOG_NAME,
             "log_tail": _redact("\n".join(lines)),
+        })
+        return base
+
+    def _fetch_status(self, base: dict, info: dict, running: bool) -> dict:
+        """取得（kind=fetch）の状態。結果はハーネスの結果行から読む。"""
+        text = _read_from(info["log_path"], info["log_offset"], 1024 * 1024)
+        result_obj = None
+        for line in text.splitlines():
+            if line.startswith(H.FETCH_RESULT_PREFIX):
+                try:
+                    obj = json.loads(line[len(H.FETCH_RESULT_PREFIX):])
+                    if isinstance(obj, dict):
+                        result_obj = obj
+                except json.JSONDecodeError:
+                    pass
+        tail = [ln for ln in text.splitlines()
+                if not ln.startswith(H.FETCH_RESULT_PREFIX)][-LOG_TAIL_LINES:]
+        code = info["exit_code"]
+        if running:
+            result, message = "running", "取得中"
+            elapsed = round(time.monotonic() - info["started_mono"], 1)
+        else:
+            result = "success" if code == 0 else "error"
+            message = FETCH_EXIT_MESSAGES.get(code, f"異常終了しました（終了コード {code}）")
+            elapsed = info["elapsed_sec"]
+            if code != 0 and result_obj and result_obj.get("error"):
+                message = str(result_obj["error"])
+        if result_obj is not None:
+            result_obj = json.loads(_redact(json.dumps(result_obj, ensure_ascii=False)))
+            message = _redact(message)
+        base.update({
+            "kind": "fetch",
+            "running": running,
+            "result": result,
+            "message": message,
+            "items": [],
+            "reset_failed": False,
+            "force_items": [],
+            "estimate_credits": 0.0,
+            "started_at": info["started_at"],
+            "finished_at": info["finished_at"],
+            "elapsed_sec": elapsed,
+            "exit_code": code,
+            "pid": info["pid"],
+            "current_item": None,
+            "fetch_result": result_obj,
+            "log_file": RUN_LOG_NAME,
+            "log_tail": _redact("\n".join(tail)),
         })
         return base
 
@@ -777,6 +974,11 @@ th, td { border-bottom: 1px solid #ddd; padding: 0.4em 0.6em; text-align: left;
 .badge.done { background: #2e7d32; }
 .badge.failed { background: #c62828; }
 .badge.pending { background: #757575; }
+.badge.stale { background: #e65100; margin-left: 0.3em; }
+.fetch-bar { margin-top: 0.6em; }
+.fetch-bar button { padding: 0.3em 0.9em; cursor: pointer; }
+#update-check { color: #555; }
+#run-detail .warn, #run-panel .warn { color: #b26a00; }
 .sub { color: #666; font-size: 0.85em; }
 .warning { background: #fff3cd; border: 1px solid #e0c36a; padding: 0.6em 1em;
            margin-top: 1em; }
@@ -820,7 +1022,12 @@ a.issue-link { color: #0b57d0; }
 <h1>issue 要約状況</h1>
 <p id="target"></p>
 <p id="credits"></p>
+<p id="update-check"></p>
 </header>
+<div class="fetch-bar">
+<button id="fetch-btn" type="button">issue を取得…</button>
+<span class="sub">GitHub から未取得の issue を取得し、完了済み件の更新をチェックします（credits は消費しません）</span>
+</div>
 <div id="mock-banner" class="mock" hidden>検証モード：環境変数
 WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わりに起動されます。</div>
 <section id="run-panel" hidden>
@@ -834,7 +1041,8 @@ WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わり�
 <button data-filter="pending">未要約</button>
 <button data-filter="failed">失敗</button>
 <button data-filter="done">完了</button>
-<button id="reload">更新</button>
+<button data-filter="stale">更新あり</button>
+<button id="reload">再読み込み</button>
 </div>
 <div class="selection">
 <button id="select-all" type="button">未要約・失敗をすべて選択</button>
@@ -851,6 +1059,9 @@ WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わり�
 </table>
 <p class="note">成果物名を押すと、別タブで本文を表示します（.md はテキスト／プレビュー切替あり）。
 番号・タイトルのリンクは元の GitHub issue を別タブで開きます。</p>
+<p class="note">「更新あり」は、取得時の更新チェックで GitHub 側の issue が手元の取得時点より
+後に更新されていた完了済み件です（表示は次回の取得まで残ります）。選択して実行すると、
+issue を再取得し、成果物を上書きして最初から（翻訳から）再実行します。</p>
 <p class="note">注：ターミナルから直接ハーネスを起動した場合の「実行中」は
 この画面では検出できません。実行中のキャンセルは画面からはできません
 （止める場合は Web UI を起動したターミナル側でプロセスを止めてください）。</p>
@@ -860,7 +1071,7 @@ WEBUI_HARNESS_SCRIPT で指定したスクリプトがハーネスの代わり�
 <div id="confirm-body"></div>
 <div class="actions">
 <button id="confirm-cancel" type="button">キャンセル</button>
-<button id="confirm-ok" type="button"><strong>実行する</strong></button>
+<button id="confirm-ok" type="button"><strong id="confirm-ok-label">実行する</strong></button>
 </div>
 </div>
 </div>
@@ -875,8 +1086,15 @@ let budget = {total: 0, warn: null, stop: null};
 let runActive = false;
 let pollTimer = null;
 let loadSeq = 0;
+let confirmAction = null;
+let fetchAvailable = true;
+// 更新ありの完了済み件（選ぶと再取得して最初から再実行）
+function isRerun(issue) {
+  return issue.status === "done" && issue.stale === true;
+}
 function selectable(issue) {
-  return !runActive && (issue.status === "pending" || issue.status === "failed");
+  return !runActive && (issue.status === "pending" || issue.status === "failed" ||
+                        isRerun(issue));
 }
 function estimateFor(n) {
   if (n <= 0) return 0;
@@ -891,6 +1109,7 @@ function updateSelectionInfo() {
   const btn = document.getElementById("run-btn");
   btn.disabled = runActive || n === 0;
   document.getElementById("select-all").disabled = runActive;
+  document.getElementById("fetch-btn").disabled = runActive || !fetchAvailable;
 }
 function fmtElapsed(sec) {
   if (sec == null) return "";
@@ -908,7 +1127,8 @@ function render() {
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
   for (const issue of allIssues) {
-    if (currentFilter !== "all" && issue.status !== currentFilter) continue;
+    if (currentFilter === "stale") { if (!isRerun(issue)) continue; }
+    else if (currentFilter !== "all" && issue.status !== currentFilter) continue;
     const tr = document.createElement("tr");
     let sub = "";
     if (issue.run_note) sub = '<div class="sub">' + esc(issue.run_note) + "</div>";
@@ -934,7 +1154,7 @@ function render() {
       "<td>" + (url && titleHtml ? linkTo(url, titleHtml) : titleHtml) +
         titleJaHtml + "</td>" +
       '<td><span class="badge ' + issue.status + '">' +
-        esc(issue.status_label) + "</span>" + sub + "</td>" +
+        esc(issue.status_label) + "</span>" + staleBadge(issue) + sub + "</td>" +
       "<td>" + esc(issue.verdict || "") + "</td>" +
       "<td>" + (issue.credits == null ? "" : issue.credits.toFixed(2)) + "</td>";
     const td = document.createElement("td");
@@ -957,6 +1177,17 @@ function render() {
 }
 const ARTIFACT_ORDER = ["final.md", "translated.md", "review.json",
                         "plan.md", "draft.md"];
+function fmtTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+}
+function staleBadge(issue) {
+  if (!isRerun(issue)) return "";
+  const tip = "GitHub 側の更新: " + fmtTime(issue.remote_updated_at);
+  return '<span class="badge stale" title="' + esc(tip) + '">更新あり</span>' +
+         '<div class="sub">' + esc(tip) + "</div>";
+}
 // 元 issue の URL。サーバが組み立てたものを、念のため形を確かめてから使う
 const ISSUE_URL_RE = /^https:\\/\\/github\\.com\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+\\/issues\\/[0-9]+$/;
 function issueUrl(issue) {
@@ -986,6 +1217,11 @@ async function load() {
   budget = {total: data.total_credits, warn: data.budget_warn_credits,
             stop: data.budget_stop_credits};
   if (data.estimate) estimate = data.estimate;
+  fetchAvailable = data.fetch_available !== false;
+  const uc = data.update_check;
+  document.getElementById("update-check").textContent = uc
+    ? "最終更新チェック: " + fmtTime(uc.checked_at) + "（更新あり " + uc.stale_count + " 件）"
+    : "最終更新チェック: 未実施（「issue を取得」で実行されます）";
   const w = document.getElementById("warnings");
   w.innerHTML = "";
   for (const msg of data.warnings || []) {
@@ -1032,6 +1268,7 @@ document.getElementById("run-btn").addEventListener("click", function () {
   if (!picks.length || runActive) return;
   const est = estimateFor(picks.length);
   const failed = picks.filter(function (i) { return i.status === "failed"; });
+  const reruns = picks.filter(isRerun);
   const otherFailed = allIssues.filter(function (i) {
     return i.status === "failed" && !selected.has(i.number);
   });
@@ -1043,6 +1280,13 @@ document.getElementById("run-btn").addEventListener("click", function () {
           estimate.per_item.toFixed(1) + "：" + estimate.basis +
           " × " + picks.length + " 件 ＋ 事前確認分 " + estimate.preflight + "）");
   addLine(body, "この操作は Copilot の credits を消費します。「実行する」を押すまで何も起動しません。");
+  if (reruns.length) {
+    addLine(body, "更新ありの完了済み件 " +
+            reruns.map(function (i) { return "#" + i.number; }).join(", ") +
+            " は、issue を GitHub から再取得したうえで、既存の成果物（final.md・translated.md 等）を" +
+            "上書きして最初から（翻訳から）再実行します（--force-items）。元の成果物は残りません。" +
+            "再取得には GITHUB_TOKEN が必要です。", "warn");
+  }
   if (failed.length) {
     addLine(body, "失敗件 " + failed.map(function (i) { return "#" + i.number; }).join(", ") +
             " を含むため、再実行（--reset-failed 付き）になります。", "warn");
@@ -1058,9 +1302,28 @@ document.getElementById("run-btn").addEventListener("click", function () {
   else if (budget.warn != null && budget.total + est > budget.warn)
     addLine(body, "注意：累積と概算の合計が予算ガードの warn " + budget.warn +
             " を超えます。", "warn");
+  openConfirm("要約の実行確認", "実行する", startRun);
+});
+document.getElementById("fetch-btn").addEventListener("click", function () {
+  if (runActive) return;
+  const body = document.getElementById("confirm-body");
+  body.innerHTML = "";
+  addLine(body, "GitHub から対象 milestone の issue 一覧を取得し、未取得の issue を保存します" +
+          "（取得済みの issue は取り直しません）。");
+  addLine(body, "あわせて、完了済みの件について GitHub 側の更新をチェックし、" +
+          "手元の取得時点より後に更新された件に「更新あり」を付けます。");
+  addLine(body, "Copilot の credits は消費しません（GitHub API のみ使います）。");
+  addLine(body, "GitHub トークン（環境変数 GITHUB_TOKEN。Web UI を起動したターミナルで設定）が必要です。",
+          "warn");
+  openConfirm("issue の取得確認", "取得する", startFetch);
+});
+function openConfirm(title, okLabel, action) {
+  document.getElementById("confirm-title").textContent = title;
+  document.getElementById("confirm-ok-label").textContent = okLabel;
+  confirmAction = action;
   document.getElementById("confirm-overlay").hidden = false;
   document.getElementById("confirm-cancel").focus();
-});
+}
 function closeConfirm() {
   document.getElementById("confirm-overlay").hidden = true;
 }
@@ -1069,19 +1332,46 @@ document.addEventListener("keydown", function (e) {
   if (e.key === "Escape") closeConfirm();
 });
 document.getElementById("confirm-ok").addEventListener("click", async function () {
-  const picks = selectedIssues();
+  const action = confirmAction;
+  confirmAction = null;
   closeConfirm();
+  if (action) await action();
+});
+async function startFetch() {
+  const errBox = document.getElementById("run-error");
+  errBox.textContent = "";
+  document.getElementById("fetch-btn").disabled = true;
+  try {
+    const res = await fetch("/api/fetch", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-WebUI-Token": RUN_TOKEN},
+      body: "{}"
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok)
+      errBox.textContent = "取得を開始できませんでした（HTTP " + res.status + "）: " +
+        (data.error || "");
+  } catch (e) {
+    errBox.textContent = "取得を開始できませんでした（" + e + "）";
+  }
+  await tick();
+}
+async function startRun() {
+  const picks = selectedIssues();
   const errBox = document.getElementById("run-error");
   errBox.textContent = "";
   if (!picks.length) return;
   const items = picks.map(function (i) { return i.number; });
   const resetFailed = picks.some(function (i) { return i.status === "failed"; });
+  const rerunStale = picks.some(isRerun);
   document.getElementById("run-btn").disabled = true;
   try {
     const res = await fetch("/api/run", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-WebUI-Token": RUN_TOKEN},
-      body: JSON.stringify({items: items, reset_failed: resetFailed})
+      body: JSON.stringify({items: items, reset_failed: resetFailed,
+                            rerun_stale: rerunStale})
     });
     let data = {};
     try { data = await res.json(); } catch (e) {}
@@ -1095,7 +1385,40 @@ document.getElementById("confirm-ok").addEventListener("click", async function (
     errBox.textContent = "実行を開始できませんでした（" + e + "）";
   }
   await tick();
-});
+}
+function renderFetch(st) {
+  let head;
+  if (st.result === "running") head = "取得中（GitHub から issue を取得・更新チェック）";
+  else if (st.result === "success") head = "取得完了（終了コード " + st.exit_code + "）";
+  else head = "取得失敗（終了コード " + st.exit_code + "）— " + (st.message || "");
+  document.getElementById("run-headline").textContent = head;
+  const detail = document.getElementById("run-detail");
+  detail.innerHTML = "";
+  const r = st.fetch_result;
+  const parts = [];
+  if (r) {
+    parts.push("対象 " + r.targets + " 件 / 新規取得 " + (r.fetched || []).length +
+               " 件 / 取得済みのためスキップ " + r.skipped + " 件 / エラー " +
+               (r.errors || []).length + " 件");
+  }
+  parts.push("経過 " + fmtElapsed(st.elapsed_sec));
+  parts.push("開始 " + fmtTime(st.started_at));
+  if (st.finished_at) parts.push("終了 " + fmtTime(st.finished_at));
+  addLine(detail, parts.join(" / "));
+  if (r && (r.errors || []).length) {
+    for (const e of r.errors)
+      addLine(detail, "エラー #" + e.issue + ": " + e.error, "warn");
+  }
+  if (r && r.update_check) {
+    const uc = r.update_check;
+    if (uc.ok)
+      addLine(detail, "更新チェック: 完了済み " + uc.checked_done + " 件を確認、更新あり " +
+              (uc.stale || []).length + " 件" +
+              ((uc.stale || []).length ? "（" + uc.stale.map(function (n) { return "#" + n; })
+                .join(", ") + "）" : ""));
+    else if (uc.warning) addLine(detail, "警告：" + uc.warning, "warn");
+  }
+}
 function renderRun(st) {
   const panel = document.getElementById("run-panel");
   document.getElementById("mock-banner").hidden = !st.harness_override;
@@ -1103,6 +1426,10 @@ function renderRun(st) {
   if (st.result === "idle") { panel.hidden = true; return; }
   panel.hidden = false;
   panel.className = st.result === "running" ? "" : st.result;
+  document.getElementById("run-log-name").textContent = st.log_file || "";
+  document.getElementById("run-log").textContent = st.log_tail || "";
+  if (st.result === "error") document.getElementById("run-log-box").open = true;
+  if (st.kind === "fetch") { renderFetch(st); return; }
   const items = (st.items || []).map(function (n) { return "#" + n; }).join(", ");
   let head;
   if (st.result === "running") head = "実行中：" + items;
@@ -1124,11 +1451,11 @@ function renderRun(st) {
   parts.push("開始 " + new Date(st.started_at).toLocaleString());
   if (st.finished_at) parts.push("終了 " + new Date(st.finished_at).toLocaleString());
   if (st.reset_failed) parts.push("--reset-failed 付き");
+  if ((st.force_items || []).length)
+    parts.push("再取得して最初から再実行: " +
+               st.force_items.map(function (n) { return "#" + n; }).join(", "));
   if (!st.running && st.result === "success") parts.push(st.message);
   document.getElementById("run-detail").textContent = parts.join(" / ");
-  document.getElementById("run-log-name").textContent = st.log_file || "";
-  document.getElementById("run-log").textContent = st.log_tail || "";
-  if (st.result === "error") document.getElementById("run-log-box").open = true;
 }
 async function refreshStatus() {
   const res = await fetch("/api/run/status");
@@ -1650,7 +1977,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "Host ヘッダが許可されていません"})
             return
         path = urlparse(self.path).path
-        if path not in ("/api/run", "/api/plantuml"):
+        if path not in ("/api/run", "/api/fetch", "/api/plantuml"):
             self._send_json(404, {"error": "not found"})
             return
         token = self.headers.get("X-WebUI-Token") or ""
@@ -1675,7 +2002,11 @@ class Handler(BaseHTTPRequestHandler):
             self._post_plantuml(body)
             return
         try:
-            result = RUNS.start(H.load_config(), body)
+            if path == "/api/fetch":
+                # 本文は使わない（空、または {} を想定）
+                result = RUNS.start_fetch(H.load_config())
+            else:
+                result = RUNS.start(H.load_config(), body)
         except RunError as e:
             self._send_json(e.code, {"error": e.message})
             return
