@@ -1,0 +1,65 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "must",
+      "location": "対象箇所: 「### 変更内容（diff の解析）」の表と、追加テスト4件の列挙",
+      "reason": "diff の変更内容の羅列になっています。`failingFlow()` や `failingStep()` の追加、`jobRepository` のフィールド化、import の整理は、運用やバージョンアップ作業をする読者には不要です。4件のテスト名を並べても、読者の業務への影響は分かりません。",
+      "fix": "表は `static` 除去と `try` 内移動の2点だけに絞ります。テストの項目は、「遷移なしで失敗したジョブが、他ジョブや再実行に影響しないことを検証する」という1〜2文にまとめます。ヘルパーやフィールド化、import の記述は削ります。"
+    },
+    {
+      "severity": "must",
+      "location": "対象箇所: 「### 利用者への影響（推測を含む）」",
+      "reason": "読者が自分のバッチに何をすべきか分かりません。6.0.x のどのバージョンで直るかも書かれていないため、バージョンアップの判断ができません。回避策の記載もありません。",
+      "fix": "次の3点を具体的に書き足します。(1) 自分のジョブが該当するかを確認する条件。例: `on(...)` による遷移で、`FAILED` を含む `ExitStatus` を網羅していない。(2) 修正リリースまでの暫定対応。例: `.from(step).on(\"*\").fail()` を追加する。これはシナリオ2で確認されています。(3) 修正の入るバージョンが入力に記載されていない点と、修正版へ上げるときの確認事項。"
+    },
+    {
+      "severity": "must",
+      "location": "対象箇所: 「課題概要」の冒頭文",
+      "reason": "1文に条件、原因、結果が詰め込まれ、長すぎます。「網羅していない」「残したまま」「壊してしまう」という言い回しも分かりにくく、最初の1文で何が起きるのか掴めません。",
+      "fix": "2文に分けます。「`on(...)` による遷移が `ExitStatus` を網羅していないジョブが失敗すると、`JobFlowExecutor` がそのスレッドに `StepExecution` を残す。同じスレッドで次に動いたジョブが、残った `StepExecution` を `ABANDONED` に更新し、メタデータを壊す」のような能動態の文にします。"
+    },
+    {
+      "severity": "should",
+      "location": "対象箇所: 「補足」の `ThreadLocal` / `abandonStepExecution()` / `SyncTaskExecutor` と、各所の `STOPPING` / `ABANDONED` / `isGreaterThan(STOPPING)`",
+      "reason": "補足が課題概要の途中に置かれ、読みの流れを切っています。`SimpleStepHandler.shouldStart` などの内部実装の詳細は、読者に不要です。一方で、`ABANDONED` が何を意味するか、症状3の `isGreaterThan(STOPPING)` と `ABANDONED` の関係は、説明が足りません。`ThreadLocal` や `SyncTaskExecutor` は、読者が既に知っている可能性が高く、説明が過剰です。",
+      "fix": "`ThreadLocal` と `SyncTaskExecutor` の説明は削ります。`abandonStepExecution()` の説明は、「前回失敗した `StepExecution` を `ABANDONED` にして再実行を止める処理」と1文に縮めます。`shouldStart` への言及は削ります。`ABANDONED` の意味は初出の箇所で補足します。"
+    },
+    {
+      "severity": "should",
+      "location": "対象箇所: 「症状3」の影響欄",
+      "reason": "「`ABANDONED` も `isGreaterThan(STOPPING)` を満たすため、更新が繰り返され…」という長文に、メソッド名や内部動作が詰まっています。受け身や「食い違う」といった表現も重なり、因果関係が追えません。",
+      "fix": "3文に分けます。(1)「別スレッドが同じ `StepExecution` の古いコピーを持っている」。(2)「そのコピーで `ABANDONED` への更新を試みると、DB 上のバージョンと合わない」。(3)「結果として `OptimisticLockingFailureException` が出る」。`isGreaterThan(STOPPING)` の記述は削ります。"
+    },
+    {
+      "severity": "should",
+      "location": "対象箇所: 「再現シナリオ」の表と PlantUML 図",
+      "reason": "表は4行の短い内容で、文章で足ります。PlantUML 図は、内部クラスの呼び出し順（`SimpleFlow.resume` や `nextState`）を細かく並べています。「原因」節とほぼ同じ内容で、重複しています。",
+      "fix": "シナリオ表は2〜3文の箇条書きにします。PlantUML 図は、「原因」節の説明と重なるため削るか、`JobFlowExecutor` 以外の登場人物と注記を減らして単純化します。"
+    },
+    {
+      "severity": "should",
+      "location": "対象箇所: 「原因」の2点目",
+      "reason": "「保護された `try`」「2つの `catch` ブロックとループ後でしか呼ばれない」「`FlowJob.doExecute` も `finally` を持たない」など、内部実装の細かい記述が続いています。どの結果が業務に響くのかが埋もれています。",
+      "fix": "「`nextState(...)` が例外を投げると `close()` が呼ばれず、ホルダーが空にならない」という結論を先に書きます。`catch` の数など細部は削ります。"
+    },
+    {
+      "severity": "should",
+      "location": "対象箇所: 「### issue と diff の整合性」",
+      "reason": "執筆者向けの検証メモのような内容です。読者の業務には直結せず、「推測されます（確認はしていません）」といった記述が複数あり、読みにくくなっています。",
+      "fix": "3〜4項目を1段落にまとめます。「issue が挙げた修正案のうち、`finally` 方式は採られていない」「症状3の専用テストはない」の2点だけ残し、他は削ります。"
+    },
+    {
+      "severity": "should",
+      "location": "対象箇所: 「原因」末尾の74975c506、および「バグの発生タイミング」内のバグ混入コミットの項",
+      "reason": "同じ内容が2か所に書かれています。「不明」という注意書きも繰り返されています。",
+      "fix": "「バグの発生タイミング」に1か所だけ残し、「原因」側の記述は削ります。"
+    },
+    {
+      "severity": "nit",
+      "location": "対象箇所: 「報告者は本番で、…」の段落と全体の用語",
+      "reason": "「恒久的」「無効化する」「リーク」「ホルダー」など、硬い表現や、語の揺れがあります。「ホルダー」は `stepExecutionHolder` を指す語で、初出時の説明がありません。",
+      "fix": "「恒久的に」は「元に戻らない形で」、「ジョブが自分自身を無効化する」は「再実行しても動かなくなる」と書き換えます。「ホルダー」は、初出で「`stepExecutionHolder`（`StepExecution` を保持する `ThreadLocal`）」と明記し、以降は用語を統一します。"
+    }
+  ]
+}
