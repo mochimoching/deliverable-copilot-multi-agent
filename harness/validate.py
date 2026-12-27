@@ -395,15 +395,22 @@ def changed_files(diff_text: str) -> list[str]:
     return [f for f in files if not f.endswith("/dev/null")]
 
 
+def source_files(diff_text: str) -> list[str]:
+    """検証5の対象となる主要ファイル名（basename。テストファイルを除く）。
+
+    writer / fixer のプロンプトに渡す一覧も同じ基準で作る（#55）。
+    """
+    return [os.path.basename(f) for f in changed_files(diff_text)
+            if "/test" not in f.lower() and "Test" not in os.path.basename(f)]
+
+
 def validate_identifiers(final_text: str, diff_text: str | None) -> tuple[bool, dict]:
     code_spans = re.findall(r"`[^`\n]+`", final_text)
     details: dict = {"code_spans": len(code_spans)}
     if diff_text is None:
         details["skipped"] = "diff が無い題材のためファイル名チェックは省略"
         return len(code_spans) > 0, details
-    files = changed_files(diff_text)
-    sources = [os.path.basename(f) for f in files
-               if "/test" not in f.lower() and "Test" not in os.path.basename(f)]
+    sources = source_files(diff_text)
     details["changed_source_files"] = sources
     # ファイル名そのものか、拡張子を除いたクラス名のどちらかが
     # 成果物に現れれば「変更対象が特定できる」とみなす
