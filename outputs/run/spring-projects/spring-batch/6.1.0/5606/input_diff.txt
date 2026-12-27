@@ -1,0 +1,31 @@
+Issue #5606: Write count is doubled in a remote chunking manager step (ChunkMessageChannelItemWriter)
+Reference: Commit dc65645d101f (2026-11-03T23:09:18Z)
+URL: https://github.com/spring-projects/spring-batch/commit/dc65645d101f3b1616d109db3bdda137dba07680
+
+--- Diff ---
+diff --git a/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java b/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
+index 04ff161409..623fbfe248 100644
+--- a/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
++++ b/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
+@@ -168,6 +168,8 @@ public ExitStatus afterStep(StepExecution stepExecution) {
+ 						+ localState.getExpecting());
+ 			}
+ 
++			stepExecution.setWriteCount(0);
++			stepExecution.setWriteSkipCount(0);
+ 			for (StepContribution contribution : getStepContributions()) {
+ 				stepExecution.apply(contribution);
+ 			}
+diff --git a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
+index 111800176e..46d764acc1 100644
+--- a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
++++ b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
+@@ -131,6 +131,7 @@ void testVanillaIteration() throws Exception {
+ 
+ 		assertEquals(6, TestItemWriter.count);
+ 		assertEquals(6, stepExecution.getReadCount());
++		assertEquals(6, stepExecution.getWriteCount());
+ 
+ 	}
+ 
+

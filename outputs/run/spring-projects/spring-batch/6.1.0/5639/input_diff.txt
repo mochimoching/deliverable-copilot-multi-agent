@@ -1,0 +1,70 @@
+Issue #5639: ChunkOrientedStep ends COMPLETED when its thread is interrupted, leaving items unprocessed
+Reference: PR #5641 (2026-11-03T20:55:10Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5641
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+index a574da63be..fbd510a196 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+@@ -101,6 +101,7 @@
+  * @author Taeik Lim
+  * @author Kim ByeongChang
+  * @author WooSeung Kim
++ * @author Gabriel Hall
+  * @since 6.0
+  */
+ public class ChunkOrientedStep<I, O> extends AbstractStep {
+@@ -828,6 +829,7 @@ private boolean interrupted(StepExecution stepExecution) {
+ 			this.interruptionPolicy.checkInterrupted(stepExecution);
+ 		}
+ 		catch (JobInterruptedException exception) {
++			stepExecution.setTerminateOnly();
+ 			return true;
+ 		}
+ 		// check external interruption via job operator
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
+index 53119d8474..7299ad4a05 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
+@@ -65,6 +65,7 @@
+  * @author Andrey Litvitski
+  * @author xeounxzxu
+  * @author Taeik Lim
++ * @author Gabriel Hall
+  */
+ public class ChunkOrientedStepTests {
+ 
+@@ -826,6 +827,31 @@ void testCommitCountOfScanSkippingAllItems(boolean concurrent) throws Exception
+ 		assertEquals(2, stepExecution.getCommitCount());
+ 	}
+ 
++	@Test
++	void testStepStopsWhenItsThreadIsInterrupted() throws Exception {
++		// given: the thread running the step is interrupted while writing the first chunk
++		ChunkOrientedStep<String, String> step = new StepBuilder("step", new ResourcelessJobRepository())
++			.<String, String>chunk(3)
++			.reader(new ListItemReader<>(List.of("a", "b", "c", "d", "e", "f")))
++			.writer(items -> Thread.currentThread().interrupt())
++			.build();
++		JobExecution jobExecution = new JobExecution(1L, new JobInstance(1L, "job"), new JobParameters());
++		StepExecution stepExecution = new StepExecution(1L, "step", jobExecution);
++
++		// when
++		try {
++			step.execute(stepExecution);
++		}
++		finally {
++			Thread.interrupted();
++		}
++
++		// then: the step stops at the chunk boundary, so it can be restarted
++		assertEquals(BatchStatus.STOPPED, stepExecution.getStatus());
++		assertEquals(ExitStatus.STOPPED.getExitCode(), stepExecution.getExitStatus().getExitCode());
++		assertEquals(3, stepExecution.getWriteCount());
++	}
++
+ 	/**
+ 	 * The default delay of a {@link RetryPolicy} is one second, which would make each
+ 	 * retry of the tests that use this policy sleep for no reason: they check how the
+
