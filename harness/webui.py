@@ -30,6 +30,11 @@ SVG 化し、img の data URI として表示する。未設定時はコード�
 だけ（ページ表示のたびに GitHub API は呼ばない）。「更新あり」の完了済み件は
 要約実行で選べ、選んだ件は --force-items（再取得して翻訳から再実行）になる。
 
+#57：失敗件は確認ダイアログで「途中から再開」（既定。--reset-failed）と
+「最初から再実行」（--force-items。--reset-failed は付けない）を選べる。
+POST /api/run の rerun_failed（最初から再実行する失敗件の番号の配列）で受け、
+失敗件以外・items 外の番号は 400。
+
 #49：複数対象。config.json の targets（無ければ fetch の1件）から対象を選ぶ。
 対象の解決は targets.py に一本化し、各 API は対象ごとの実効 config で動く。
 対象の指定はクエリ文字列 target=<name>（GET /api/issues、artifact API、
@@ -683,6 +688,7 @@ def parse_run_request(body: bytes) -> tuple[list[int], bool | None, bool]:
 
     戻り値: (番号, reset_failed, rerun_stale)。rerun_stale は「更新ありの
     完了済み件を、成果物を上書きして再実行する」ことへの明示の同意（#43）。
+    失敗件の最初から再実行（rerun_failed）は parse_rerun_failed で検証する。
     """
     try:
         data = json.loads(body.decode("utf-8"))
@@ -710,6 +716,35 @@ def parse_run_request(body: bytes) -> tuple[list[int], bool | None, bool]:
     if not isinstance(rerun_stale, bool):
         raise RunError(400, "rerun_stale は true / false で指定してください")
     return numbers, reset_failed, rerun_stale
+
+
+def parse_rerun_failed(body: bytes, numbers: list[int]) -> list[int]:
+    """POST /api/run の本文の rerun_failed（#57）。形式と選択との照合のみ。
+
+    rerun_failed は「途中再開ではなく、再取得して最初から再実行する失敗件」の
+    issue 番号の配列（省略時・空配列は従来どおり全件途中再開）。items に含まれ
+    ない番号・重複・番号以外は 400。失敗件かどうかの照合は呼び出し側で行う。
+    本文の形式自体は parse_run_request で検証済みであること。
+    """
+    data = json.loads(body.decode("utf-8"))
+    value = data.get("rerun_failed", [])
+    if value is None:
+        value = []
+    if not isinstance(value, list):
+        raise RunError(400, "rerun_failed は最初から再実行する失敗件の issue 番号の"
+                            "配列で指定してください")
+    picked: list[int] = []
+    for x in value:
+        if type(x) is not int:
+            raise RunError(400, "rerun_failed の issue 番号が不正です: "
+                           + json.dumps(x, ensure_ascii=False))
+        if x not in numbers:
+            raise RunError(400, f"rerun_failed の #{x} は items（選択した件）に"
+                                "含まれていません")
+        if x in picked:
+            raise RunError(400, f"rerun_failed の issue 番号が重複しています: {x}")
+        picked.append(x)
+    return picked
 
 
 def parse_run_backend(body: bytes, cfg: dict) -> str:
@@ -787,6 +822,7 @@ class RunManager:
             if self._active():
                 raise RunError(409, self._busy_message())
             numbers, _requested_reset, rerun_stale = parse_run_request(body)
+            rerun_failed = parse_rerun_failed(body, numbers)
             backend = parse_run_backend(body, cfg)
             payload = collect_payload(cfg, backend)
             by_num = {i["number"]: i for i in payload["issues"]}
@@ -799,14 +835,22 @@ class RunManager:
             if not_stale:
                 raise RunError(400, "完了済み（更新なし）の issue は実行できません: "
                                + ", ".join(str(n) for n in not_stale))
+            # 失敗件の最初から再実行（#57）は、失敗件にだけ適用できる（安全側で拒否）
+            not_failed = [n for n in rerun_failed
+                          if by_num[n]["status"] != "failed"]
+            if not_failed:
+                raise RunError(400, "rerun_failed（最初から再実行）は失敗件にだけ指定"
+                               "できます。失敗件ではない issue: "
+                               + ", ".join(str(n) for n in not_failed))
             # 更新ありの完了済み件は、再取得して最初から再実行する（#43）。
             # 成果物を上書きするため、本文での明示の同意を必須にする
-            force = done
-            if force and not rerun_stale:
+            if done and not rerun_stale:
                 raise RunError(400, "更新ありの完了済み件 "
-                               + ", ".join(str(n) for n in force)
+                               + ", ".join(str(n) for n in done)
                                + " を含みます。成果物を上書きして再実行する場合は"
                                " rerun_stale: true を指定してください")
+            # --force-items は選択順（--items の順）にそろえる
+            force = [n for n in numbers if n in done or n in rerun_failed]
             if force:
                 reason = fetch_unavailable_reason(cfg)
                 if reason is None and not (cfg.get("fetch") or {}).get("enabled"):
@@ -815,11 +859,17 @@ class RunManager:
                     reason = ("GITHUB_TOKEN が未設定です。再実行には issue の再取得が"
                               "必要なため、Web UI を起動するターミナルで設定してください")
                 if reason:
-                    raise RunError(400, "更新あり件の再実行ができません: " + reason)
-            # 失敗件を含む場合は、リクエストの reset_failed の有無によらず
-            # --reset-failed を付ける（付けないとハーネスがスキップするため）。
-            # 失敗件を含まない場合は付けない（他の失敗件まで戻さないため）。
-            reset_failed = any(by_num[n]["status"] == "failed" for n in numbers)
+                    kinds = [k for k, xs in (("更新あり件", done),
+                                             ("失敗件", rerun_failed)) if xs]
+                    raise RunError(400, "・".join(kinds)
+                                   + "の最初からの再実行ができません: " + reason)
+            # 途中から再開する失敗件（rerun_failed に含まれない失敗件）を含む場合は、
+            # リクエストの reset_failed の有無によらず --reset-failed を付ける
+            # （付けないとハーネスがスキップするため）。含まない場合は付けない
+            # （他の失敗件まで戻さないため。最初から再実行の失敗件は --force-items
+            # だけで実行対象になるので --reset-failed は不要）。
+            reset_failed = any(by_num[n]["status"] == "failed"
+                               and n not in rerun_failed for n in numbers)
             estimate = estimate_credits(payload["estimate"], len(numbers))
 
             target_name = (cfg.get("target") or {}).get("name")
@@ -849,6 +899,7 @@ class RunManager:
                 "items": numbers,
                 "reset_failed": reset_failed,
                 "force_items": force,
+                "rerun_failed": rerun_failed,
                 "estimate_credits": estimate,
                 **backend_info,
             })
@@ -856,6 +907,7 @@ class RunManager:
                     "items": numbers,
                     "reset_failed": reset_failed,
                     "force_items": force,
+                    "rerun_failed": rerun_failed,
                     "estimate_credits": estimate,
                     **backend_info,
                     "started_at": info["started_at"]}
@@ -1031,6 +1083,7 @@ class RunManager:
             "items": info["items"],
             "reset_failed": info["reset_failed"],
             "force_items": info.get("force_items") or [],
+            "rerun_failed": info.get("rerun_failed") or [],
             "estimate_credits": info["estimate_credits"],
             "started_at": info["started_at"],
             "finished_at": info["finished_at"],
@@ -1174,6 +1227,9 @@ a.issue-link { color: #0b57d0; }
 #confirm-box { background: #fff; padding: 1.2em 1.5em; max-width: 36em;
                width: 90%; border-radius: 0.4em; max-height: 85vh; overflow: auto; }
 #confirm-box .warn { color: #b26a00; }
+#failed-mode { margin: 0.6em 0; border: 1px solid #ccc; border-radius: 0.3em; }
+#failed-mode label.mode { display: block; margin: 0.2em 0; cursor: pointer; }
+#failed-mode-picks label.mode { display: inline-block; margin-right: 1em; }
 #confirm-box .actions { margin-top: 1em; text-align: right; }
 #confirm-box .actions button { margin-left: 0.5em; padding: 0.4em 1.2em; cursor: pointer; }
 </style>
@@ -1648,14 +1704,8 @@ document.getElementById("run-btn").addEventListener("click", function () {
             "上書きして最初から（翻訳から）再実行します（--force-items）。元の成果物は残りません。" +
             "再取得には GITHUB_TOKEN が必要です。", "warn");
   }
-  if (failed.length) {
-    addLine(body, "失敗件 " + failed.map(function (i) { return "#" + i.number; }).join(", ") +
-            " を含むため、再実行（--reset-failed 付き）になります。", "warn");
-    if (otherFailed.length)
-      addLine(body, "注意：--reset-failed はハーネスの仕様上、選択していない失敗件 " +
-              otherFailed.map(function (i) { return "#" + i.number; }).join(", ") +
-              " の状態も途中段階（未要約）に戻します（実行はされません）。", "warn");
-  }
+  failedRerunPick = [];
+  if (failed.length) renderFailedMode(body, failed, otherFailed);
   if (budget.stop != null && budget.total + est > budget.stop)
     addLine(body, "警告：累積 " + fmtCost(budget.total, be) + " ＋ 概算 " + fmtEstimate(est) +
             " が予算ガード（" + BACKEND_LABELS[be] + "）の stop " + fmtCost(budget.stop, be, 2) +
@@ -1680,6 +1730,95 @@ document.getElementById("fetch-btn").addEventListener("click", function () {
           "warn");
   openConfirm("issue の取得確認", "取得する", startFetch);
 });
+// 失敗件の再実行方法（#57）。確認ダイアログで選んだ「最初から再実行」の件番号。
+// 既定は空（＝従来どおり全件途中から再開）
+let failedRerunPick = [];
+function issueList(xs) {
+  return xs.map(function (i) { return "#" + i.number; }).join(", ");
+}
+// 確認ダイアログの「失敗件の再実行方法」。失敗件を含む場合だけ呼ばれる
+function renderFailedMode(body, failed, otherFailed) {
+  const box = document.createElement("fieldset");
+  box.id = "failed-mode";
+  const legend = document.createElement("legend");
+  legend.textContent = "失敗件 " + issueList(failed) + " の再実行方法";
+  box.appendChild(legend);
+  function radio(value, label, checked, disabled) {
+    const lab = document.createElement("label");
+    lab.className = "mode";
+    const r = document.createElement("input");
+    r.type = "radio";
+    r.name = "failed-mode";
+    r.value = value;
+    r.checked = checked;
+    r.disabled = !!disabled;
+    lab.appendChild(r);
+    lab.appendChild(document.createTextNode(" " + label));
+    box.appendChild(lab);
+    return r;
+  }
+  const resume = radio("resume", "途中から再開（既定。既存の成果物がある段階から続ける）", true);
+  const scratch = radio("scratch", "最初から再実行（再取得して翻訳からやり直す）", false,
+                        !fetchAvailable);
+  if (!fetchAvailable)
+    addLine(box, "最初から再実行には issue の再取得が必要なため、この対象では選べません" +
+            "（自前取得モードではありません）。", "sub");
+  // 失敗件が複数のときは、最初から再実行する件を個別に選べる（外した件は途中から再開）
+  const picks = document.createElement("div");
+  picks.id = "failed-mode-picks";
+  const checks = [];
+  if (failed.length > 1) {
+    addLine(picks, "最初から再実行する失敗件（外した件は途中から再開）：");
+    for (const i of failed) {
+      const lab = document.createElement("label");
+      lab.className = "mode";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = String(i.number);
+      cb.checked = true;
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(" #" + i.number));
+      picks.appendChild(lab);
+      checks.push(cb);
+    }
+  }
+  box.appendChild(picks);
+  const note = document.createElement("div");
+  note.id = "failed-mode-note";
+  box.appendChild(note);
+  body.appendChild(box);
+  function update() {
+    const isScratch = scratch.checked;
+    picks.hidden = !isScratch;
+    failedRerunPick = !isScratch ? [] : failed.filter(function (i) {
+      return checks.length === 0 ||
+        checks.some(function (cb) { return cb.checked && Number(cb.value) === i.number; });
+    }).map(function (i) { return i.number; });
+    const scratchSet = new Set(failedRerunPick);
+    const resumed = failed.filter(function (i) { return !scratchSet.has(i.number); });
+    const redo = failed.filter(function (i) { return scratchSet.has(i.number); });
+    note.innerHTML = "";
+    if (resumed.length) {
+      addLine(note, "失敗件 " + issueList(resumed) +
+              " は途中から再開します（--reset-failed 付き。review.json 等の既存の成果物が" +
+              "ある段階から続けるため、writer 等の前段は再実行されません）。", "warn");
+      if (otherFailed.length)
+        addLine(note, "注意：--reset-failed はハーネスの仕様上、選択していない失敗件 " +
+                issueList(otherFailed) +
+                " の状態も途中段階（未要約）に戻します（実行はされません）。", "warn");
+    }
+    if (redo.length)
+      addLine(note, "失敗件 " + issueList(redo) + " は、issue を GitHub から再取得して" +
+              "既存の成果物（translated.md・plan.md・draft.md・review.json・final.md 等）を" +
+              "上書きし、翻訳からやり直します（--force-items）。元の成果物は残りません。" +
+              "利用枠は途中再開と違い、1件分フルにかかります（翻訳から全役割を実行）。" +
+              "再取得には GITHUB_TOKEN が必要です。", "warn");
+  }
+  resume.addEventListener("change", update);
+  scratch.addEventListener("change", update);
+  for (const cb of checks) cb.addEventListener("change", update);
+  update();
+}
 function openConfirm(title, okLabel, action) {
   document.getElementById("confirm-title").textContent = title;
   document.getElementById("confirm-ok-label").textContent = okLabel;
@@ -1726,7 +1865,13 @@ async function startRun() {
   errBox.textContent = "";
   if (!picks.length) return;
   const items = picks.map(function (i) { return i.number; });
-  const resetFailed = picks.some(function (i) { return i.status === "failed"; });
+  const rerunFailed = picks.filter(function (i) {
+    return i.status === "failed" && failedRerunPick.indexOf(i.number) >= 0;
+  }).map(function (i) { return i.number; });
+  // 途中から再開する失敗件が残る場合だけ reset_failed（サーバ側でも同じ判定をする）
+  const resetFailed = picks.some(function (i) {
+    return i.status === "failed" && rerunFailed.indexOf(i.number) < 0;
+  });
   const rerunStale = picks.some(isRerun);
   document.getElementById("run-btn").disabled = true;
   try {
@@ -1734,7 +1879,8 @@ async function startRun() {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-WebUI-Token": RUN_TOKEN},
       body: JSON.stringify({items: items, reset_failed: resetFailed,
-                            rerun_stale: rerunStale, backend: backendOrDefault()})
+                            rerun_stale: rerunStale, rerun_failed: rerunFailed,
+                            backend: backendOrDefault()})
     });
     let data = {};
     try { data = await res.json(); } catch (e) {}
