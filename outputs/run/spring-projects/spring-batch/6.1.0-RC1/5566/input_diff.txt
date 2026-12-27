@@ -1,0 +1,228 @@
+Issue #5566: BatchObservabilityBeanPostProcessor doesn't respect manually configured `observationRegistry`
+Reference: PR #5567 (2026-09-30T01:32:10Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5567
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessor.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessor.java
+index 76a5938e90..5575519d13 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessor.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessor.java
+@@ -36,6 +36,7 @@
+  *
+  * @author Mahmoud Ben Hassine
+  * @author Sanghyuk Jung
++ * @author Yanming Zhou
+  * @since 5.0
+  */
+ public class BatchObservabilityBeanPostProcessor implements BeanFactoryPostProcessor, BeanPostProcessor {
+@@ -64,13 +65,22 @@ public Object postProcessAfterInitialization(Object bean, String beanName) throw
+ 					|| target instanceof TaskExecutorJobOperator) {
+ 				ObservationRegistry observationRegistry = this.beanFactory.getBean(ObservationRegistry.class);
+ 				if (target instanceof AbstractJob job) {
+-					job.setObservationRegistry(observationRegistry);
++					if (job.getObservationRegistry() == null
++							|| job.getObservationRegistry() == ObservationRegistry.NOOP) {
++						job.setObservationRegistry(observationRegistry);
++					}
+ 				}
+ 				if (target instanceof AbstractStep step) {
+-					step.setObservationRegistry(observationRegistry);
++					if (step.getObservationRegistry() == null
++							|| step.getObservationRegistry() == ObservationRegistry.NOOP) {
++						step.setObservationRegistry(observationRegistry);
++					}
+ 				}
+ 				if (target instanceof TaskExecutorJobOperator operator) {
+-					operator.setObservationRegistry(observationRegistry);
++					if (operator.getObservationRegistry() == null
++							|| operator.getObservationRegistry() == ObservationRegistry.NOOP) {
++						operator.setObservationRegistry(observationRegistry);
++					}
+ 				}
+ 			}
+ 		}
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/job/AbstractJob.java b/spring-batch-core/src/main/java/org/springframework/batch/core/job/AbstractJob.java
+index 86772f3849..9c4c78f1bf 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/job/AbstractJob.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/job/AbstractJob.java
+@@ -59,6 +59,7 @@
+  * @author Lucas Ward
+  * @author Dave Syer
+  * @author Mahmoud Ben Hassine
++ * @author Yanming Zhou
+  */
+ @NullUnmarked // FIXME to remove once default constructors (required by the batch XML
+ 				// namespace) are removed
+@@ -421,6 +422,10 @@ private void updateStatus(JobExecution jobExecution, BatchStatus status) {
+ 		jobRepository.update(jobExecution);
+ 	}
+ 
++	public ObservationRegistry getObservationRegistry() {
++		return this.observationRegistry;
++	}
++
+ 	public void setObservationRegistry(ObservationRegistry observationRegistry) {
+ 		this.observationRegistry = observationRegistry;
+ 	}
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/launch/support/TaskExecutorJobOperator.java b/spring-batch-core/src/main/java/org/springframework/batch/core/launch/support/TaskExecutorJobOperator.java
+index 1a8df5c97a..d62dccf0a7 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/launch/support/TaskExecutorJobOperator.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/launch/support/TaskExecutorJobOperator.java
+@@ -57,6 +57,7 @@
+  * @author Will Schipp
+  * @author Mahmoud Ben Hassine
+  * @author Yejeong Ham
++ * @author Yanming Zhou
+  * @since 6.0
+  */
+ @SuppressWarnings("removal")
+@@ -93,6 +94,10 @@ public void setTaskExecutor(TaskExecutor taskExecutor) {
+ 		this.taskExecutor = taskExecutor;
+ 	}
+ 
++	public @Nullable ObservationRegistry getObservationRegistry() {
++		return this.observationRegistry;
++	}
++
+ 	/**
+ 	 * Set the observation registry to use for observations. Defaults to
+ 	 * {@link ObservationRegistry#NOOP}.
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/step/AbstractStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/step/AbstractStep.java
+index 79043f83cc..0eba4ebab1 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/step/AbstractStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/step/AbstractStep.java
+@@ -60,6 +60,7 @@
+  * @author Chris Schaefer
+  * @author Mahmoud Ben Hassine
+  * @author Jinwoo Bae
++ * @author Yanming Zhou
+  */
+ // FIXME remove once default constructors (required by the XML namespace) are removed
+ @NullUnmarked
+@@ -465,6 +466,10 @@ else if (ex instanceof NoSuchJobException || ex.getCause() instanceof NoSuchJobE
+ 		return exitStatus;
+ 	}
+ 
++	public ObservationRegistry getObservationRegistry() {
++		return this.observationRegistry;
++	}
++
+ 	public void setObservationRegistry(ObservationRegistry observationRegistry) {
+ 		this.observationRegistry = observationRegistry;
+ 	}
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessorTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessorTests.java
+index 7ac9520228..db07e69353 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessorTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessorTests.java
+@@ -19,17 +19,22 @@
+ import org.junit.jupiter.api.Test;
+ 
+ import org.springframework.aop.framework.ProxyFactory;
++import org.springframework.batch.core.job.SimpleJob;
+ import org.springframework.batch.core.launch.JobOperator;
+ import org.springframework.batch.core.launch.support.TaskExecutorJobOperator;
++import org.springframework.batch.core.repository.JobRepository;
++import org.springframework.batch.core.step.tasklet.TaskletStep;
+ import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+ import org.springframework.test.util.ReflectionTestUtils;
+ 
+ import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.mockito.Mockito.mock;
+ 
+ /**
+  * Test class for {@link BatchObservabilityBeanPostProcessor}.
+  *
+  * @author Sanghyuk Jung
++ * @author Yanming Zhou
+  */
+ class BatchObservabilityBeanPostProcessorTests {
+ 
+@@ -39,6 +44,34 @@ class BatchObservabilityBeanPostProcessorTests {
+ 
+ 	private final BatchObservabilityBeanPostProcessor postProcessor = new BatchObservabilityBeanPostProcessor();
+ 
++	@Test
++	void observationRegistryShouldBeSetOnJob() {
++		// given
++		this.beanFactory.registerSingleton("observationRegistry", this.observationRegistry);
++		this.postProcessor.postProcessBeanFactory(this.beanFactory);
++		SimpleJob job = new SimpleJob();
++
++		// when
++		this.postProcessor.postProcessAfterInitialization(job, "job");
++
++		// then
++		assertSame(this.observationRegistry, ReflectionTestUtils.getField(job, "observationRegistry"));
++	}
++
++	@Test
++	void observationRegistryShouldBeSetOnStep() {
++		// given
++		this.beanFactory.registerSingleton("observationRegistry", this.observationRegistry);
++		this.postProcessor.postProcessBeanFactory(this.beanFactory);
++		TaskletStep step = new TaskletStep(mock(JobRepository.class));
++
++		// when
++		this.postProcessor.postProcessAfterInitialization(step, "step");
++
++		// then
++		assertSame(this.observationRegistry, ReflectionTestUtils.getField(step, "observationRegistry"));
++	}
++
+ 	@Test
+ 	void observationRegistryShouldBeSetOnJobOperator() {
+ 		// given
+@@ -72,4 +105,52 @@ void observationRegistryShouldBeSetOnProxiedJobOperator() {
+ 		assertSame(this.observationRegistry, ReflectionTestUtils.getField(target, "observationRegistry"));
+ 	}
+ 
++	@Test
++	void observationRegistryShouldNotBeSetOnJobIfConfigured() {
++		// given
++		this.beanFactory.registerSingleton("observationRegistry", this.observationRegistry);
++		this.postProcessor.postProcessBeanFactory(this.beanFactory);
++		ObservationRegistry usedObservationRegistry = mock(ObservationRegistry.class);
++		SimpleJob job = new SimpleJob();
++		job.setObservationRegistry(usedObservationRegistry);
++
++		// when
++		this.postProcessor.postProcessAfterInitialization(job, "job");
++
++		// then
++		assertSame(usedObservationRegistry, ReflectionTestUtils.getField(job, "observationRegistry"));
++	}
++
++	@Test
++	void observationRegistryShouldNotBeSetOnStepIfConfigured() {
++		// given
++		this.beanFactory.registerSingleton("observationRegistry", this.observationRegistry);
++		this.postProcessor.postProcessBeanFactory(this.beanFactory);
++		ObservationRegistry usedObservationRegistry = mock(ObservationRegistry.class);
++		TaskletStep step = new TaskletStep(mock(JobRepository.class));
++		step.setObservationRegistry(usedObservationRegistry);
++
++		// when
++		this.postProcessor.postProcessAfterInitialization(step, "step");
++
++		// then
++		assertSame(usedObservationRegistry, ReflectionTestUtils.getField(step, "observationRegistry"));
++	}
++
++	@Test
++	void observationRegistryShouldNotBeSetOnJobOperatorIfConfigured() {
++		// given
++		this.beanFactory.registerSingleton("observationRegistry", this.observationRegistry);
++		this.postProcessor.postProcessBeanFactory(this.beanFactory);
++		TaskExecutorJobOperator jobOperator = new TaskExecutorJobOperator();
++		ObservationRegistry usedObservationRegistry = mock(ObservationRegistry.class);
++		jobOperator.setObservationRegistry(usedObservationRegistry);
++
++		// when
++		this.postProcessor.postProcessAfterInitialization(jobOperator, "jobOperator");
++
++		// then
++		assertSame(usedObservationRegistry, ReflectionTestUtils.getField(jobOperator, "observationRegistry"));
++	}
++
+ }
+

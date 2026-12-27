@@ -32,8 +32,8 @@
  "guidelines_dir": "guidelines",
  "input_base": null,
  "input_warn_chars": 45000,
- "model": "claude-sonnet-5.5",
- "plantuml_jar": null,
+ "model": "claude-sonnet-5.6",
+ "plantuml_jar": "../lib/plantuml-1.2026.10.jar",
  "plantuml_java": "java",
  "required_sections": [
   "課題概要",

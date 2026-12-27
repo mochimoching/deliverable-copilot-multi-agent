@@ -1,0 +1,156 @@
+Issue #5558: Restart after a failure during chunk scanning skips the remaining items of the chunk in ChunkOrientedStep
+Reference: PR #5600 (2026-10-15T07:24:03Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5600
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+index 42cb91a737..553bf806d2 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+@@ -97,6 +97,7 @@
+  * @author Yanming Zhou
+  * @author Taeik Lim
+  * @author Kim ByeongChang
++ * @author WooSeung Kim
+  * @since 6.0
+  */
+ public class ChunkOrientedStep<I, O> extends AbstractStep {
+@@ -459,6 +460,9 @@ protected void doExecute(StepExecution stepExecution) throws Exception {
+ 					// (eg JpaTransactionManager) has marked it as globally rollback-only
+ 					// (eg after a JPA flush failure) but not locally rollback-only.
+ 					transactionStatus.setRollbackOnly();
++					if (scanning && !tracker.isScanMode()) {
++						recordScanEndedWithSkip(stepExecution.getExecutionContext(), tracker);
++					}
+ 					chunkTransactionEvent.transactionStatus = BatchMetrics.STATUS_ROLLED_BACK;
+ 					chunkTransactionEvent.commit();
+ 					return;
+@@ -511,6 +515,23 @@ private void updateStreamsWhileScanning(ExecutionContext executionContext, Chunk
+ 		}
+ 	}
+ 
++	/*
++	 * Record the end of a scan whose last scanned item was skipped. The transaction of
++	 * that item is rolled back, so no reader checkpoint is taken for the end of the scan,
++	 * although all the reads of the chunk are settled at that point. If the reader keeps
++	 * restart state, the scan offset is moved past all of them, so that a restart after a
++	 * failure occurring before the next commit does not process the skipped item again.
++	 * The offset is kept in memory only: the next commit replaces it, otherwise it is
++	 * saved with the execution context when the step ends.
++	 */
++	private void recordScanEndedWithSkip(ExecutionContext executionContext, ChunkTracker<I, O> tracker) {
++		ExecutionContext readerState = new ExecutionContext();
++		this.readerItemStream.update(readerState);
++		if (!readerState.isEmpty()) {
++			executionContext.putInt(CHUNK_SCAN_OFFSET, tracker.getReadsSinceCheckpoint());
++		}
++	}
++
+ 	private void processNextChunk(TransactionStatus status, StepContribution contribution,
+ 			StepExecution stepExecution) {
+ 		if (isConcurrent()) {
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepScanModeRestartIntegrationTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepScanModeRestartIntegrationTests.java
+index 4bb9a7bc73..512bed7103 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepScanModeRestartIntegrationTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepScanModeRestartIntegrationTests.java
+@@ -60,6 +60,7 @@
+  * after the last item read.
+  *
+  * @author Kim ByeongChang
++ * @author WooSeung Kim
+  */
+ class ChunkOrientedStepScanModeRestartIntegrationTests {
+ 
+@@ -276,6 +277,73 @@ void testRestartAfterFailureInTheChunkFollowingACompletedScan() throws Exception
+ 		assertEquals(List.of("1", "10", "3", "4", "5", "6", "7", "8", "9"), deliveredItems(context));
+ 	}
+ 
++	@Test
++	void testRestartAfterFailureInTheChunkFollowingAScanThatEndedWithASkip() throws Exception {
++		// given: the scan of chunk [1..5] writes 1 to 4 and ends by skipping 5, in a
++		// transaction that is rolled back, then chunk [6..10] fails with a
++		// non-skippable exception on 8 before any transaction is committed
++		SKIPPABLE_WRITE_FAILURES.add("5");
++		NON_SKIPPABLE_WRITE_FAILURES.add("8");
++		ApplicationContext context = new AnnotationConfigApplicationContext(TestConfiguration.class,
++				TwoChunksStepConfiguration.class);
++
++		// when
++		JobExecution firstExecution = start(context);
++		List<String> deliveredBeforeRestart = deliveredItems(context);
++		SKIPPABLE_WRITE_FAILURES.clear();
++		NON_SKIPPABLE_WRITE_FAILURES.clear();
++		JobExecution secondExecution = restart(context, firstExecution);
++
++		// then: the restart resumes with chunk [6..10], 5 is not processed again
++		assertEquals(BatchStatus.FAILED, firstExecution.getStatus());
++		assertEquals(List.of("1", "2", "3", "4"), deliveredBeforeRestart);
++		assertEquals(BatchStatus.COMPLETED, secondExecution.getStatus());
++		assertEquals(List.of("1", "10", "2", "3", "4", "6", "7", "8", "9"), deliveredItems(context));
++	}
++
++	@Test
++	void testRestartAfterFailureInTheChunkFollowingAScanThatEndedWithASkipInConcurrentMode() throws Exception {
++		// given
++		SKIPPABLE_WRITE_FAILURES.add("5");
++		NON_SKIPPABLE_WRITE_FAILURES.add("8");
++		ApplicationContext context = new AnnotationConfigApplicationContext(TestConfiguration.class,
++				TwoChunksConcurrentStepConfiguration.class);
++
++		// when
++		JobExecution firstExecution = start(context);
++		SKIPPABLE_WRITE_FAILURES.clear();
++		NON_SKIPPABLE_WRITE_FAILURES.clear();
++		JobExecution secondExecution = restart(context, firstExecution);
++
++		// then
++		assertEquals(BatchStatus.FAILED, firstExecution.getStatus());
++		assertEquals(BatchStatus.COMPLETED, secondExecution.getStatus());
++		assertEquals(List.of("1", "10", "2", "3", "4", "6", "7", "8", "9"), deliveredItems(context));
++	}
++
++	@Test
++	void testRestartAfterFailureInTheChunkFollowingAScanThatSkippedAllItems() throws Exception {
++		// given: the scan of chunk [1..5] skips all of its items, so nothing is committed
++		// while scanning, then chunk [6..10] fails with a non-skippable exception on 8
++		SKIPPABLE_WRITE_FAILURES.addAll(Set.of("1", "2", "3", "4", "5"));
++		NON_SKIPPABLE_WRITE_FAILURES.add("8");
++		ApplicationContext context = new AnnotationConfigApplicationContext(TestConfiguration.class,
++				TwoChunksStepConfiguration.class);
++
++		// when
++		JobExecution firstExecution = start(context);
++		List<String> deliveredBeforeRestart = deliveredItems(context);
++		SKIPPABLE_WRITE_FAILURES.clear();
++		NON_SKIPPABLE_WRITE_FAILURES.clear();
++		JobExecution secondExecution = restart(context, firstExecution);
++
++		// then: the restart resumes with chunk [6..10]
++		assertEquals(BatchStatus.FAILED, firstExecution.getStatus());
++		assertEquals(List.of(), deliveredBeforeRestart);
++		assertEquals(BatchStatus.COMPLETED, secondExecution.getStatus());
++		assertEquals(List.of("10", "6", "7", "8", "9"), deliveredItems(context));
++	}
++
+ 	@Test
+ 	void testRestartAfterFailureDuringScanWithAReaderThatDoesNotSaveItsState() throws Exception {
+ 		// given: same as the first test, but the reader does not save its state and
+@@ -584,4 +652,17 @@ public Step step(JobRepository jobRepository, JdbcTransactionManager transaction
+ 
+ 	}
+ 
++	@Configuration
++	static class TwoChunksConcurrentStepConfiguration {
++
++		@Bean
++		public Step step(JobRepository jobRepository, JdbcTransactionManager transactionManager,
++				JdbcTemplate jdbcTemplate) {
++			return stepBuilder(jobRepository, transactionManager, jdbcTemplate, TEN_ITEMS, 5, 5)
++				.taskExecutor(new SimpleAsyncTaskExecutor())
++				.build();
++		}
++
++	}
++
+ }
+

@@ -1,0 +1,60 @@
+Issue #5520: `FlatFileItemReaderBuilder.addComment()` throws `UnsupportedOperationException` after `comments(...)`
+Reference: PR #5523 (2026-09-03T12:57:53Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5523
+
+--- Diff ---
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/builder/FlatFileItemReaderBuilder.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/builder/FlatFileItemReaderBuilder.java
+index f4ae15b249..ef0568fe50 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/builder/FlatFileItemReaderBuilder.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/file/builder/FlatFileItemReaderBuilder.java
+@@ -224,7 +224,7 @@ public FlatFileItemReaderBuilder<T> addComment(String comment) {
+ 	 * @see FlatFileItemReader#setComments(String[])
+ 	 */
+ 	public FlatFileItemReaderBuilder<T> comments(String... comments) {
+-		this.comments = Arrays.asList(comments);
++		this.comments = new ArrayList<>(Arrays.asList(comments));
+ 		return this;
+ 	}
+ 
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/builder/FlatFileItemReaderBuilderTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/builder/FlatFileItemReaderBuilderTests.java
+index 554ac0453b..62f5d8f2f9 100644
+--- a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/builder/FlatFileItemReaderBuilderTests.java
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/file/builder/FlatFileItemReaderBuilderTests.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2016-2025 the original author or authors.
++ * Copyright 2016-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -313,6 +313,29 @@ void testComments() throws Exception {
+ 		assertNull(reader.read());
+ 	}
+ 
++	@Test
++	void testAddCommentAfterComments() throws Exception {
++		FlatFileItemReader<Foo> reader = new FlatFileItemReaderBuilder<Foo>().name("fooReader")
++			.resource(getResource("1,2,3\n@this is a comment\n+so is this\n4,5,6"))
++			.comments("@")
++			.addComment("+")
++			.delimited()
++			.names("first", "second", "third")
++			.targetType(Foo.class)
++			.build();
++
++		reader.open(new ExecutionContext());
++		Foo item = reader.read();
++		assertEquals(1, item.getFirst());
++		assertEquals(2, item.getSecond());
++		assertEquals("3", item.getThird());
++		item = reader.read();
++		assertEquals(4, item.getFirst());
++		assertEquals(5, item.getSecond());
++		assertEquals("6", item.getThird());
++		assertNull(reader.read());
++	}
++
+ 	@Test
+ 	void testEmptyComments() throws Exception {
+ 		FlatFileItemReader<Foo> reader = new FlatFileItemReaderBuilder<Foo>().name("fooReader")
+
