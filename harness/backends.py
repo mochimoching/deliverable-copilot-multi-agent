@@ -22,26 +22,49 @@ LABELS = {"copilot": "GitHub Copilot", "claude": "Claude Code"}
 UNITS = {"copilot": "credits", "claude": "usd"}
 UNIT_LABELS = {"credits": "credits", "usd": "USD"}
 
-# 予算ガードのしきい値の config キーと既定値（サービスごと）
-BUDGET_KEYS = {
-    "copilot": ("budget_warn_credits", "budget_stop_credits"),
-    "claude": ("budget_warn_usd", "budget_stop_usd"),
+# ---------------------------------------------------------------- 設定（#53）
+# サービスごとの設定は config の backends.<サービス名> にまとめる：
+#   "backends": {"copilot": {"bin", "model", "budget_warn", "budget_stop"},
+#                "claude":  {"bin", "model", "budget_warn", "budget_stop",
+#                            "role_prompt", "extra_args"}}
+# 予算の単位はサービスで決まる（copilot=credits、claude=USD）。
+# 解決は項目単位で backends.<サービス>.<項目> > 旧キー（平坦） > 既定値。
+# harness / webui はサービス設定を必ずここ（backend_settings ほか）経由で読む。
+SETTING_FIELDS = {
+    "copilot": ("bin", "model", "budget_warn", "budget_stop"),
+    "claude": ("bin", "model", "budget_warn", "budget_stop",
+               "role_prompt", "extra_args"),
 }
-BUDGET_DEFAULTS = {
-    "copilot": (300.0, 600.0),
-    "claude": (15.0, 30.0),
+# 後方互換：#53 より前の平坦なキー（項目 → 旧キー）
+LEGACY_KEYS = {
+    "copilot": {"bin": "copilot_bin", "model": "model",
+                "budget_warn": "budget_warn_credits",
+                "budget_stop": "budget_stop_credits"},
+    "claude": {"bin": "claude_bin", "model": "claude_model",
+               "budget_warn": "budget_warn_usd", "budget_stop": "budget_stop_usd",
+               "role_prompt": "claude_role_prompt",
+               "extra_args": "claude_extra_args"},
 }
-# モデル名の config キー（copilot は従来どおり model）
-MODEL_KEYS = {"copilot": "model", "claude": "claude_model"}
-# 既定モデル（config に無い場合）。claude は明示値を既定にする
-# （AI明示・state の記録を実行前に確定させ、Copilot 側と同じ系統の
-# モデルにそろえるため）。config で null を指定した場合は CLI 既定に任せ、
-# 実際に使われたモデル名は応答（modelUsage）から取る。
-MODEL_DEFAULTS = {"copilot": "claude-sonnet-5.5", "claude": "claude-sonnet-5-5"}
+# 既定値（config に無い場合）。model は明示値を既定にする（AI明示・state の
+# 記録を実行前に確定させ、両サービスで同じ系統のモデルにそろえるため）。
+# model に null を指定した場合は CLI 既定に任せ、claude では実際に使われた
+# モデル名を応答（modelUsage）から取る。
+DEFAULTS = {
+    "copilot": {"bin": "copilot", "model": "claude-sonnet-5.5",
+                "budget_warn": 300.0, "budget_stop": 600.0},
+    "claude": {"bin": "claude", "model": "claude-sonnet-5-5",
+               "budget_warn": 15.0, "budget_stop": 30.0,
+               "role_prompt": "auto", "extra_args": []},
+}
+ROLE_PROMPT_VALUES = ("auto", "arg", "stdin")
 
 
 class BackendError(ValueError):
     """backend の指定が不正。"""
+
+
+class BackendConfigError(ValueError):
+    """config のサービス設定（backends / 旧キー）が不正。"""
 
 
 def validate_backend(value) -> str:
@@ -70,20 +93,133 @@ def unit_label(backend: str) -> str:
     return UNIT_LABELS[UNITS[backend]]
 
 
+def _js(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _backends_section(cfg: dict) -> dict:
+    """config の backends を検査して返す（無ければ空）。"""
+    section = cfg.get("backends")
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise BackendConfigError(
+            "config.json の backends はサービス名をキーにしたオブジェクトで"
+            f"指定してください（指定値: {_js(section)}）")
+    unknown = [k for k in section if k not in BACKENDS]
+    if unknown:
+        raise BackendConfigError(
+            f"config.json の backends に未知のサービス名があります: "
+            f"{', '.join(_js(k) for k in unknown)}"
+            f"（指定できるのは {' / '.join(BACKENDS)}）")
+    for name, sub in section.items():
+        if sub is None:
+            continue
+        if not isinstance(sub, dict):
+            raise BackendConfigError(
+                f"config.json の backends.{name} はオブジェクトで指定してください"
+                f"（指定値: {_js(sub)}）")
+        bad = [k for k in sub if k not in SETTING_FIELDS[name]]
+        if bad:
+            raise BackendConfigError(
+                f"config.json の backends.{name} に未知の項目があります: "
+                f"{', '.join(_js(k) for k in bad)}"
+                f"（指定できるのは {' / '.join(SETTING_FIELDS[name])}）")
+    return section
+
+
+def _check_field(backend: str, field: str, value, where: str):
+    """1項目を検査し、実効値にして返す（null・空の扱いは従来の旧キーと同じ）。"""
+    default = DEFAULTS[backend][field]
+    if field == "bin":
+        if value is None or value == "":
+            return default
+        if not isinstance(value, str):
+            raise BackendConfigError(
+                f"config.json の {where} は実行ファイル名（文字列）で指定してください"
+                f"（指定値: {_js(value)}）")
+        return value
+    if field == "model":
+        if value is None or value == "":
+            return None  # CLI 既定に任せる
+        if not isinstance(value, str):
+            raise BackendConfigError(
+                f"config.json の {where} はモデル名（文字列）か null で指定してください"
+                f"（指定値: {_js(value)}）")
+        return value
+    if field in ("budget_warn", "budget_stop"):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or value != value or value in (float("inf"), float("-inf"))
+                or value < 0):
+            raise BackendConfigError(
+                f"config.json の {where} は 0 以上の数値で指定してください"
+                f"（単位 {UNIT_LABELS[UNITS[backend]]}。指定値: {_js(value)}）")
+        return value
+    if field == "role_prompt":
+        if value is None or value == "":
+            return default
+        if value not in ROLE_PROMPT_VALUES:
+            raise BackendConfigError(
+                f"config.json の {where} は {' / '.join(ROLE_PROMPT_VALUES)} の"
+                f"いずれかを指定してください（指定値: {_js(value)}）")
+        return value
+    if field == "extra_args":
+        if value is None:
+            return list(default)
+        if not isinstance(value, list) or not all(isinstance(a, str) for a in value):
+            raise BackendConfigError(
+                f"config.json の {where} は文字列の配列で指定してください"
+                f"（指定値: {_js(value)}）")
+        return list(value)
+    raise KeyError(field)
+
+
+def backend_settings(cfg: dict, backend: str) -> dict:
+    """backend のサービス設定を項目単位で解決して返す。
+
+    優先順位：backends.<backend>.<項目> > 旧キー（LEGACY_KEYS） > 既定値。
+    不正な型・値は BackendConfigError。返す値：
+      bin（未解決の実行ファイル名）、model（None なら CLI 既定）、
+      budget_warn / budget_stop（その backend の単位）、
+      claude のみ role_prompt / extra_args。
+    """
+    validate_backend(backend)
+    sub = _backends_section(cfg).get(backend) or {}
+    out = {}
+    for field in SETTING_FIELDS[backend]:
+        legacy = LEGACY_KEYS[backend][field]
+        if field in sub:
+            value, where = sub[field], f"backends.{backend}.{field}"
+        elif legacy in cfg:
+            value, where = cfg[legacy], f"{legacy}（旧形式のキー）"
+        else:
+            out[field] = DEFAULTS[backend][field]
+            if isinstance(out[field], list):
+                out[field] = list(out[field])
+            continue
+        out[field] = _check_field(backend, field, value, where)
+    return out
+
+
+def check_config(cfg: dict) -> dict:
+    """全サービスの設定を解決・検査する（起動時の検査用）。{backend: 設定}。"""
+    return {b: backend_settings(cfg, b) for b in BACKENDS}
+
+
 def model_for(cfg: dict, backend: str) -> str | None:
-    """backend のモデル名。claude で null 指定なら None（CLI 既定に任せる）。"""
-    key = MODEL_KEYS[backend]
-    if key in cfg:
-        value = cfg[key]
-        return value if isinstance(value, str) and value else None
-    return MODEL_DEFAULTS[backend]
+    """backend のモデル名。null 指定なら None（CLI 既定に任せる）。"""
+    return backend_settings(cfg, backend)["model"]
+
+
+def bin_for(cfg: dict, backend: str) -> str:
+    """backend の実行ファイル名（PATH 解決前の設定値。既定はサービス名）。"""
+    return backend_settings(cfg, backend)["bin"]
 
 
 def budget_for(cfg: dict, backend: str) -> tuple[float, float]:
     """(warn, stop) をその backend の単位で返す。"""
-    wk, sk = BUDGET_KEYS[backend]
-    dw, ds = BUDGET_DEFAULTS[backend]
-    return float(cfg.get(wk, dw)), float(cfg.get(sk, ds))
+    s = backend_settings(cfg, backend)
+    return float(s["budget_warn"]), float(s["budget_stop"])
 
 
 def fmt_cost(value: float, backend: str) -> str:

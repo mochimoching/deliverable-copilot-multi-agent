@@ -82,9 +82,17 @@ python3 harness.py --backend copilot --status          # サービス別の累�
   `--disallowedTools` に変換）。サービス定義と累計の計算は `backends.py`。
 - Claude Code はログイン済み（`claude` → /login）が前提です。子プロセスには
   `ANTHROPIC_API_KEY`／`ANTHROPIC_AUTH_TOKEN`・`GITHUB_TOKEN`／`GH_TOKEN` を渡しません。
+- サービスごとの設定は config の `backends.copilot`／`backends.claude` にまとめます
+  （#53。項目名は両サービス共通で `bin`／`model`／`budget_warn`／`budget_stop`、
+  claude だけ `role_prompt`／`extra_args` も）。書かなかった項目は既定値
+  （copilot：`copilot`／`claude-sonnet-5.5`／300／600、claude：`claude`／
+  `claude-sonnet-5-5`／15／30／`"auto"`／`[]`）。未知のサービス名・項目や
+  型の違う値はエラー終了（終了コード 2）。設定の解決は `backends.py` に集約。
+  旧形式の平坦なキー（`model`・`copilot_bin`・`budget_warn_credits`・`claude_model`
+  など）も後方互換として読みます（両方あれば項目ごとに `backends` 側が優先）。
 - 予算ガード・累計の単位はサービスごと：Copilot は credits
-  （`budget_warn_credits`／`budget_stop_credits`）、Claude Code は USD
-  （`budget_warn_usd`／`budget_stop_usd`、既定 15／30。`total_cost_usd` は
+  （`backends.copilot.budget_warn`／`budget_stop`）、Claude Code は USD
+  （`backends.claude.budget_warn`／`budget_stop`、既定 15／30。`total_cost_usd` は
   API 料金換算の概算）。run-log の各行に `backend`・`unit`・`cost` が入り、
   backend の無い既存行は Copilot として数えます。`--status` は両サービスの
   累計を単位つきで表示します。

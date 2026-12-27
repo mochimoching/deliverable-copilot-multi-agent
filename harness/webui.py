@@ -489,6 +489,7 @@ def collect_payload(cfg: dict, backend: str | None = None) -> dict:
         except OSError as e:
             warnings.append(f"run-log.jsonl を読めませんでした: {e}")
     totals = {}
+    settings = B.check_config(cfg)  # サービス設定は backends.py 経由で読む（#53）
     for b in B.BACKENDS:
         warn, stop = B.budget_for(cfg, b)
         totals[b] = {"label": B.LABELS[b], "unit": B.unit_of(b),
@@ -568,8 +569,9 @@ def collect_payload(cfg: dict, backend: str | None = None) -> dict:
         },
         # 互換用（Copilot の credits）。画面は backend / totals を使う
         "total_credits": round(totals_raw["copilot"], 4),
-        "budget_warn_credits": cfg.get("budget_warn_credits"),
-        "budget_stop_credits": cfg.get("budget_stop_credits"),
+        # API の項目名は互換のため据え置き（値は backends.copilot の解決値）
+        "budget_warn_credits": settings["copilot"]["budget_warn"],
+        "budget_stop_credits": settings["copilot"]["budget_stop"],
         "backend": backend,
         "default_backend": B.resolve_backend(cfg),
         "backends": [{"name": b, "label": B.LABELS[b],
@@ -2293,6 +2295,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload = collect_payload(cfg, backend)
                 payload["targets"] = [T.public_info(t) for t in all_targets]
                 RUNS.overlay(payload)
+            except B.BackendConfigError as e:
+                self._send_json(500, {"error": f"AI サービスの設定が不正です: {e}"})
+                return
             except Exception as e:
                 self._send_json(500, {"error": f"一覧の取得に失敗しました: {e}"})
                 return
@@ -2564,6 +2569,11 @@ def main(argv: list[str] | None = None) -> int:
         all_targets = T.list_targets(cfg)
     except T.TargetError as e:
         print(f"config.json の対象設定が不正です: {e}")
+        return 1
+    try:
+        B.check_config(cfg)
+    except B.BackendConfigError as e:
+        print(f"AI サービスの設定が不正です: {e}")
         return 1
     print("対象: " + ", ".join(t["name"] for t in all_targets)
           + f"（{len(all_targets)} 件。既定は先頭）", flush=True)
