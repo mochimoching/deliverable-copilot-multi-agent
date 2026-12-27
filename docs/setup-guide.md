@@ -1,6 +1,6 @@
 # セットアップ手順 — Copilot マルチエージェント環境
 - 流れ：対話型（VS Code）で型を作り、次にバッチ実行（CLI）へ進む。対応 OS：Linux / Windows（ハーネスは Python 標準ライブラリのみ）
-- **Windows 手順は未検証**（実機確認済みは Linux のみ。確認後にこの注記を外す）
+- **Windows 手順は検証済み**（2026-12-27 に Windows 環境で要約まで完走を確認。Linux も実機確認済み）
 
 ## 共通：構成要素・必要なもの・事前確認
 - エージェント定義5ファイル：`.github/agents/` の translator（全文翻訳のみ）／planner（計画のみ、読み取り・検索だけ）／writer（計画に沿った実装・執筆）／reviewer（JSON の修正指示だけ、読み取り・検索だけ）／fixer（レビューJSONの範囲だけ修正）
@@ -61,7 +61,7 @@ Copy-Item .github\agents\*.agent.md "$env:USERPROFILE\.copilot\agents\"
 - 記録を残す：面（VS Code／CLI／cloud）、消費 credits、verdict と指摘件数、fixer が範囲外を触らなかったか、人の手戻し回数
 - 成功基準：全遷移が定義どおり／reviewer が JSON のみ返す／fixer が指摘範囲外を変更しない／消費が記録できる。2〜3件で型が固まれば完了
 - **3. Copilot CLI の導入とログイン**：公式の現行手順で導入する（winget、または `npm install -g @github/copilot`。npm の場合は Node.js が前提）
-- **未検証**：npm 経由では `copilot.cmd` というシム経由の起動になる場合があり、ハーネス（Python の subprocess）からそのまま起動できるかは確認中。起動できない場合は `copilot_bin` に実行ファイルの実パスを書くことを試す
+- npm 経由では `copilot.cmd` というシム経由の起動になる場合があるが、ハーネス（Python の subprocess）からそのまま起動できることを 2026-12-27 に確認済み。起動できない場合は `copilot_bin` に実行ファイルの実パスを書くことを試す
 - `copilot login` で作業用アカウントにログインする（アカウントの取り違えに注意）。`copilot --agent <名前>` で呼べることも最小プロンプトで確認する
 - 疎通は表示上の状態でなく最小の実呼び出しで確認し、消費 credits が表示されることを見る。利用可能モデルはプランと組織設定で変わるので、config のモデル名は呼べることを確認してから固定する
 - **4. ハーネスの配置と実行**：`python --version` で Python 3 を確認する（Microsoft Store の案内が開く場合は python.org 等から導入し直す）。ハーネス一式を作業フォルダにコピーして `config.json` を見直す
@@ -88,7 +88,7 @@ python harness.py --limit 2
 | handoffs で遷移しない | 実行面・バージョンによっては無視される仕様。遷移は人が送るか、ハーネスで実行する |
 | 消費が想定より速い | 入力サイズが主因になりやすい（大きい件では単価が2倍近くになることがある）。入力を小さく分ける、予算ガードの stop を下げる |
 | ログインが外れている | 表示上の有効期限でなく実呼び出しで確認し、再ログインする |
-| Windows でハーネスから copilot を起動できない（未検証） | npm シム（copilot.cmd）経由が原因の可能性。copilot_bin に実パスを書いて試す。解消したらこの行と冒頭の未検証注記を更新する |
+| Windows でハーネスから copilot を起動できない | npm シム（copilot.cmd）経由が原因の可能性。copilot_bin に実パスを書いて試す（2026-12-27 の確認ではシム経由のまま起動・完走できた） |
 | 事前確認で「Classic Personal Access Tokens (ghp_) are not supported by Copilot」 | 取得用 GITHUB_TOKEN が CLI に渡り、保存済みログインより優先されたため。修正版では CLI 起動時に自動で除外される。旧版の回避策：`--fetch-only` で取得後に環境変数 GITHUB_TOKEN を外して実行する |
 | UnicodeDecodeError（'cp932' codec can't decode） | 日本語 Windows で CLI 出力を cp932 復号していたため。修正版で UTF-8 指定に解消。旧版の回避策：環境変数 PYTHONUTF8=1 を設定して実行する |
 | Windows で役割がファイルを作成せず短い返答で終わる／ログが JSON でなくプレーンテキスト | 旧版がプロンプトをコマンドライン引数（-p）で渡しており、npm シム（copilot.cmd）経由の cmd.exe 解析で長大な引数が壊れ、後続オプションまで巻き込まれたため。修正版ではプロンプトを標準入力で渡して解消 |
