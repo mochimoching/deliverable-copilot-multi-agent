@@ -1,0 +1,54 @@
+Issue #5708: MongoItemWriter documentation does not describe its transactional behavior with a MongoTransactionManager
+Reference: Commit 101ef4453c6b (2026-12-10T18:58:55Z)
+URL: https://github.com/spring-projects/spring-batch/commit/101ef4453c6b4438dff6d17c42f4cfa4bf22beb7
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/appendix.adoc b/spring-batch-docs/modules/ROOT/pages/appendix.adoc
+index 912d506e50..789bda6621 100644
+--- a/spring-batch-docs/modules/ROOT/pages/appendix.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/appendix.adoc
+@@ -105,9 +105,11 @@ This reader stores message offsets in the execution context to support restart c
+             A delete flag can also be configured to send delete events to the topic.|No
+ |`MimeMessageItemWriter`|Using Spring's `JavaMailSender`, items of type `MimeMessage`
+             are sent as mail messages.|Yes
+-|`MongoItemWriter`|Given a `MongoOperations` object, items are written
+-            through the `MongoOperations.save(Object)` method.  The actual write is delayed
+-            until the last possible moment before the transaction commits.|Yes
++|`MongoItemWriter`|Given a `MongoOperations` object, items are written with bulk
++            operations (insert, upsert, or remove, depending on the configured mode). When a
++            transaction is active, the actual write is delayed until just before the transaction
++            commits, and it is rolled back with the transaction only if the step uses a
++            `MongoTransactionManager`.|Yes
+ |`PropertyExtractingDelegatingItemWriter`|Extends `AbstractMethodInvokingDelegator`
+             creating arguments on the fly. Arguments are created by retrieving
+             the values from the fields in the item to be processed (through a
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/data/MongoItemWriter.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/data/MongoItemWriter.java
+index 5e5da812c8..2d4d6da25a 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/data/MongoItemWriter.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/data/MongoItemWriter.java
+@@ -31,10 +31,20 @@
+ /**
+  * <p>
+  * A {@link ItemWriter} implementation that writes to a MongoDB store using an
+- * implementation of Spring Data's {@link MongoOperations}. Since MongoDB is not a
+- * transactional store, a best effort is made to persist written data at the last moment,
+- * yet still honor job status contracts. No attempt to roll back is made if an error
+- * occurs during writing.
++ * implementation of Spring Data's {@link MongoOperations}, with bulk operations (insert,
++ * upsert or remove, depending on the {@link Mode}).
++ * </p>
++ *
++ * <p>
++ * When a transaction is active, the items are buffered and written just before the
++ * transaction commits. With a {@code MongoTransactionManager} (MongoDB 4.0 or later on a
++ * replica set, 4.2 or later on a sharded cluster), the writes are part of the transaction
++ * and are rolled back with it. With any other transaction manager (like the default
++ * {@code ResourcelessTransactionManager} of steps), the writes are not transactional:
++ * they are performed as late as possible, but they are not rolled back if an error
++ * occurs. Since the items are written when the transaction commits, write errors are
++ * thrown outside the call to {@link #write(Chunk)}, so the skip and retry policies of a
++ * fault-tolerant step do not apply to them.
+  * </p>
+  *
+  * <p>
+

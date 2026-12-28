@@ -1,0 +1,989 @@
+Issue #5707: Centralize copyright and license notices in root NOTICE and LICENSE files
+Reference: Commit a1425d1c1928 (2026-12-07T14:18:18Z)
+URL: https://github.com/spring-projects/spring-batch/commit/a1425d1c192813e81467985a55d008e9712eae88
+
+--- Diff ---
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index c6ad7d3a70..e8b05090ee 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -113,42 +113,18 @@ If you see intersecting lines, that usually means that you forgot to rebase you
+ 
+ Please carefully follow the same [code style as Spring Framework](https://github.com/spring-projects/spring-framework/wiki/Code-Style).
+ 
+-### Add Apache license header to all new classes
++### Add the license header to all new classes
++
++Every new source file starts with the following header. It has no year and no author, so there is nothing to update when you modify a file later.
+ 
+ ```java
+ /*
+- * Copyright 2002-2013 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+-
+ package ...;
+ ```
+ 
+-### Update license header to modified files as necessary
+-
+-Always check the date range in the Apache license header. For example, if you've modified a file in 2013 whose header still reads
+-
+-```java
+- * Copyright 2002-2011 the original author or authors.
+-```
+-
+-then be sure to update it to 2013 appropriately
+-
+-```java
+- * Copyright 2002-2013 the original author or authors.
+-```
+-
+ ### Use @since tags
+ 
+ Use @since tags for newly-added public API types and methods e.g.
+diff --git a/LICENSE.txt b/LICENSE
+similarity index 100%
+rename from LICENSE.txt
+rename to LICENSE
+diff --git a/NOTICE b/NOTICE
+new file mode 100644
+index 0000000000..c9094b49a0
+--- /dev/null
++++ b/NOTICE
+@@ -0,0 +1,8 @@
++Spring Batch Framework
++Copyright 2007-present the original author or authors.
++
++This product includes software developed by the Spring project
++(https://spring.io/).
++
++This product is licensed to you under the Apache License, Version 2.0,
++the text of which is available in the LICENSE file.
+\ No newline at end of file
+diff --git a/README.md b/README.md
+index 7a21f61a72..2501d3e823 100644
+--- a/README.md
++++ b/README.md
+@@ -163,4 +163,4 @@ Please see our [code of conduct](https://github.com/spring-projects/.github/blob
+ 
+ # License
+ 
+-Spring Batch is Open Source software released under the [Apache 2.0 license](https://www.apache.org/licenses/LICENSE-2.0.html).
++Spring Batch is Open Source software released under the [Apache 2.0 license](https://www.apache.org/licenses/LICENSE-2.0.html), see [LICENSE](./LICENSE).
+diff --git a/pom.xml b/pom.xml
+index fdea4b5062..b9c850d032 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -157,6 +157,7 @@
+ 		<maven-failsafe-plugin.version>3.6.1</maven-failsafe-plugin.version>
+ 		<maven-javadoc-plugin.version>3.12.0</maven-javadoc-plugin.version>
+ 		<maven-source-plugin.version>3.4.0</maven-source-plugin.version>
++		<maven-antrun-plugin.version>3.1.0</maven-antrun-plugin.version>
+ 		<flatten-maven-plugin.version>1.9.0</flatten-maven-plugin.version>
+ 		<maven-deploy-plugin.version>3.2.0</maven-deploy-plugin.version>
+ 		<maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
+@@ -199,6 +200,20 @@
+ 	</dependencyManagement>
+ 
+ 	<build>
++		<!-- LICENSE and NOTICE go to META-INF of the binary and sources jars (see also the antrun plugin below for the javadoc jar) -->
++		<resources>
++			<resource>
++				<directory>src/main/resources</directory>
++			</resource>
++			<resource>
++				<directory>${project.basedir}/..</directory>
++				<includes>
++					<include>LICENSE</include>
++					<include>NOTICE</include>
++				</includes>
++				<targetPath>META-INF</targetPath>
++			</resource>
++		</resources>
+ 		<plugins>
+ 			<plugin>
+ 				<groupId>io.spring.javaformat</groupId>
+@@ -380,6 +395,35 @@
+ 				<artifactId>maven-deploy-plugin</artifactId>
+ 				<version>${maven-deploy-plugin.version}</version>
+ 			</plugin>
++			<plugin>
++				<!-- Add LICENSE and NOTICE to the javadoc jar, which the javadoc plugin cannot do.
++					Inherited by all modules, but a no-op where there is no javadoc jar (parent,
++					bom, samples, docs). -->
++				<groupId>org.apache.maven.plugins</groupId>
++				<artifactId>maven-antrun-plugin</artifactId>
++				<version>${maven-antrun-plugin.version}</version>
++				<executions>
++					<execution>
++						<id>add-license-to-javadoc-jar</id>
++						<phase>package</phase>
++						<goals>
++							<goal>run</goal>
++						</goals>
++						<configuration>
++							<target xmlns:if="ant:if">
++								<property name="javadoc.jar" value="${project.build.directory}/${project.build.finalName}-javadoc.jar"/>
++								<available file="${javadoc.jar}" property="javadoc.jar.exists"/>
++								<jar if:set="javadoc.jar.exists" destfile="${javadoc.jar}" update="true">
++									<zipfileset dir="${project.basedir}/.." prefix="META-INF">
++										<include name="LICENSE"/>
++										<include name="NOTICE"/>
++									</zipfileset>
++								</jar>
++							</target>
++						</configuration>
++					</execution>
++				</executions>
++			</plugin>
+ 		</plugins>
+ 	</build>
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/BatchConstants.java b/spring-batch-core/src/main/java/org/springframework/batch/core/BatchConstants.java
+index 6714bc1e58..1a244e148d 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/BatchConstants.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/BatchConstants.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2022-present the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/BatchStatus.java b/spring-batch-core/src/main/java/org/springframework/batch/core/BatchStatus.java
+index 155d36719d..640061443d 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/BatchStatus.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/BatchStatus.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2026 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/Entity.java b/spring-batch-core/src/main/java/org/springframework/batch/core/Entity.java
+index d440c93f2c..18d5a7b1ad 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/Entity.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/Entity.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/ExitStatus.java b/spring-batch-core/src/main/java/org/springframework/batch/core/ExitStatus.java
+index 0200839a77..697d424c37 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/ExitStatus.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/ExitStatus.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/SpringBatchVersion.java b/spring-batch-core/src/main/java/org/springframework/batch/core/SpringBatchVersion.java
+index e15adbf9eb..786aeeab8c 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/SpringBatchVersion.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/SpringBatchVersion.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2022-present the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterChunk.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterChunk.java
+index 2f89c86304..4e6559a1fc 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterChunk.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterChunk.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2002-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterChunkError.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterChunkError.java
+index 0e0b51b203..ab52e44d30 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterChunkError.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterChunkError.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2012-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterJob.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterJob.java
+index a3c343e3c9..ddc513418a 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterJob.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterJob.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterProcess.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterProcess.java
+index 0498fab9e9..aa84aa68fb 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterProcess.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterProcess.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterRead.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterRead.java
+index 84ac36d110..92b4d17bb9 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterRead.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterRead.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2002-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterStep.java
+index c9d25ee211..8720c19382 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterStep.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterWrite.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterWrite.java
+index b6833d9096..7d7bca3a40 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterWrite.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/AfterWrite.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeChunk.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeChunk.java
+index 0a5fe0e3d1..f0865bcf9b 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeChunk.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeChunk.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2002-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeJob.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeJob.java
+index f47ba4bbb5..0dc6cba041 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeJob.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeJob.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeProcess.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeProcess.java
+index 519eb29bb2..a7190bf582 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeProcess.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeProcess.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2002-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeRead.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeRead.java
+index 61fcdb3ee3..5bea5c0254 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeRead.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeRead.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2002-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeStep.java
+index 5db8edbe2a..8b1098176f 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeStep.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeWrite.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeWrite.java
+index 177f7268bd..b2f059dde1 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeWrite.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/BeforeWrite.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnChunkError.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnChunkError.java
+index 22022076c2..1ca4c595f7 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnChunkError.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnChunkError.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2025-present the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnProcessError.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnProcessError.java
+index f5ffb5bff5..5e881ccb9e 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnProcessError.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnProcessError.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnReadError.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnReadError.java
+index f55c2aacc1..a63955c579 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnReadError.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnReadError.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2002-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInProcess.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInProcess.java
+index 56ac26a81a..0a0bb52908 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInProcess.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInProcess.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInRead.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInRead.java
+index e8dd2595fd..316a8b6666 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInRead.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInRead.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInWrite.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInWrite.java
+index fb58b4fc1e..9685113482 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInWrite.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnSkipInWrite.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnWriteError.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnWriteError.java
+index cf7f153715..76dc187fb7 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnWriteError.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/OnWriteError.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ 
+ package org.springframework.batch.core.annotation;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/package-info.java b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/package-info.java
+index bb88ba4d60..12a6c6522f 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/package-info.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/annotation/package-info.java
+@@ -1,3 +1,8 @@
++/*
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
++ */
++
+ /**
+  * Annotations for java based configuration of listeners.
+  *
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/aot/CoreRuntimeHints.java b/spring-batch-core/src/main/java/org/springframework/batch/core/aot/CoreRuntimeHints.java
+index 3c077a041c..275b67ed72 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/aot/CoreRuntimeHints.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/aot/CoreRuntimeHints.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2022-present the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.aot;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/BatchConfigurationException.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/BatchConfigurationException.java
+index 1a8ad98035..0171a4e0fc 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/BatchConfigurationException.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/BatchConfigurationException.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2014-2022 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.configuration;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/DuplicateJobException.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/DuplicateJobException.java
+index a8fd88a27a..2166b52499 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/DuplicateJobException.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/DuplicateJobException.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2023 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.configuration;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobFactory.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobFactory.java
+index 513abf02e8..c9bfe3140b 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobFactory.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobFactory.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.configuration;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobLocator.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobLocator.java
+index bb288380a8..abe89382ee 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobLocator.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobLocator.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2018 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.configuration;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobRegistry.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobRegistry.java
+index fd367a55ae..249460ce4b 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobRegistry.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/JobRegistry.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.configuration;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/ListableJobLocator.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/ListableJobLocator.java
+index 567770e395..4f5253261d 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/ListableJobLocator.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/ListableJobLocator.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.configuration;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/StepRegistry.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/StepRegistry.java
+index b6f4493c84..82ea361479 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/StepRegistry.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/StepRegistry.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2012-2022 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.configuration;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/AutomaticJobRegistrarBeanPostProcessor.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/AutomaticJobRegistrarBeanPostProcessor.java
+index c9bb8a0414..1b3df9029b 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/AutomaticJobRegistrarBeanPostProcessor.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/AutomaticJobRegistrarBeanPostProcessor.java
+@@ -1,17 +1,6 @@
+ /*
+- * Copyright 2022-2025 the original author or authors.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *      https://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
++ * Copyright and licensing information for this source code can be found in
++ * the NOTICE and LICENSE files distributed with this project.
+  */
+ package org.springframework.batch.core.configuration.annotation;
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessor.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchObservabilityBeanPostProcessor.java
+index 4eed8486f7..470a435821 100644
+--- a/spring-batch-core
+
+[Warning: Diff truncated at 50000 characters]

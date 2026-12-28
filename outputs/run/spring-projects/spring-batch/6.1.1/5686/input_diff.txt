@@ -1,0 +1,157 @@
+Issue #5686: Retry followed by skip does not recover when the retried write returns successfully on a rollback-only transaction
+Reference: Commit 19386c337d19 (2026-12-03T03:13:12Z)
+URL: https://github.com/spring-projects/spring-batch/commit/19386c337d1997bf8b5cbc24c9c1564710323c76
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+index 53cb078f4e..81e11c3960 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+@@ -19,6 +19,7 @@
+ import java.util.LinkedList;
+ import java.util.List;
+ import java.util.concurrent.Future;
++import java.util.concurrent.atomic.AtomicReference;
+ 
+ import io.micrometer.observation.Observation;
+ import org.apache.commons.logging.Log;
+@@ -1060,13 +1061,23 @@ private void writeChunk(Chunk<O> chunk, List<ScanItem<I, O>> scanItems, StepCont
+ 		chunkWriteEvent.begin();
+ 		try (var scope = observation.openScope()) {
+ 			this.compositeItemWriteListener.beforeWrite(chunk);
+-			doWrite(chunk);
++			Throwable retriedFailure = doWrite(chunk);
+ 			// the write may return normally (eg because a retried write attempt no
+ 			// longer throws) even though a participant (eg a JPA transaction manager,
+ 			// after a resource-level failure like an OptimisticLockException) has
+ 			// independently marked the transaction rollback-only: the chunk must not be
+ 			// counted as written in that case
+ 			if (status.isRollbackOnly()) {
++				if (retriedFailure != null) {
++					// a write attempt failed and the retry went on in the same, now
++					// doomed, transaction: further attempts cannot commit. The retry is
++					// handled as exhausted, with the exception of the failed attempt as
++					// its cause, so that the skip policy and the scan of the chunk in
++					// new transactions can recover it
++					throw new RetryException(
++							"The retried chunk write completed without an exception, but the transaction is rollback-only",
++							retriedFailure);
++				}
+ 				throw new SilentlyRolledBackException(
+ 						"The chunk write completed without an exception, but the transaction is rollback-only");
+ 			}
+@@ -1120,12 +1131,23 @@ else if (this.faultTolerant && exception instanceof RetryException retryExceptio
+ 		}
+ 	}
+ 
+-	private void doWrite(Chunk<O> chunk) throws Exception {
++	/*
++	 * Write the chunk. Returns the exception of the last failed attempt if the write
++	 * succeeded after a retry, or null if the first attempt succeeded.
++	 */
++	private @Nullable Throwable doWrite(Chunk<O> chunk) throws Exception {
+ 		if (this.faultTolerant) {
++			AtomicReference<Throwable> lastFailure = new AtomicReference<>();
+ 			Retryable<Void> retryableWrite = new Retryable<>() {
+ 				@Override
+ 				public Void execute() throws Throwable {
+-					itemWriter.write(chunk);
++					try {
++						itemWriter.write(chunk);
++					}
++					catch (Throwable failure) {
++						lastFailure.set(failure);
++						throw failure;
++					}
+ 					return null;
+ 				}
+ 
+@@ -1135,9 +1157,11 @@ public String getName() {
+ 				}
+ 			};
+ 			this.retryTemplate.execute(retryableWrite);
++			return lastFailure.get();
+ 		}
+ 		else {
+ 			this.itemWriter.write(chunk);
++			return null;
+ 		}
+ 	}
+ 
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepFaultToleranceJpaIntegrationTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepFaultToleranceJpaIntegrationTests.java
+index 4edc5f8b4f..243b8968cb 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepFaultToleranceJpaIntegrationTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepFaultToleranceJpaIntegrationTests.java
+@@ -126,6 +126,35 @@ void testChunkFailsWhenInPlaceRetrySucceedsOnAnAlreadyDoomedTransaction() throws
+ 		Assertions.assertEquals("v1", persistedName);
+ 	}
+ 
++	/*
++	 * A retry that returns normally on an already doomed transaction is handled as an
++	 * exhausted retry: with a skip policy that accepts the exception, the chunk is
++	 * scanned in new transactions, where the item can be written.
++	 */
++	@Test
++	void testRetryThenSkipRecoversWhenInPlaceRetrySucceedsOnAnAlreadyDoomedTransaction() throws Exception {
++		// given
++		ApplicationContext context = new AnnotationConfigApplicationContext(
++				OptimisticLockingRetryAndSkipJobConfiguration.class);
++		JobOperator jobOperator = context.getBean(JobOperator.class);
++		Job job = context.getBean(Job.class);
++		JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++		jdbcTemplate.update("insert into person_target (id, name, version) values (1, 'v1', 0)");
++
++		// when
++		JobExecution jobExecution = jobOperator.start(job, new JobParameters());
++
++		// then: the first attempt fails and dooms the transaction, the retry is
++		// abandoned and the item is written in a new transaction of the scan
++		StepExecution stepExecution = jobExecution.getStepExecutions().iterator().next();
++		Assertions.assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++		Assertions.assertEquals(1, stepExecution.getWriteCount());
++		Assertions.assertEquals(0, stepExecution.getSkipCount());
++		Assertions.assertEquals(1, stepExecution.getRollbackCount());
++		String persistedName = jdbcTemplate.queryForObject("select name from person_target where id = 1", String.class);
++		Assertions.assertEquals("v2", persistedName);
++	}
++
+ 	@Configuration
+ 	@EnableBatchProcessing
+ 	@EnableJdbcJobRepository
+@@ -183,14 +212,32 @@ public Step step(JobRepository jobRepository, JpaTransactionManager transactionM
+ 				// already doomed
+ 				entityManager.flush();
+ 			};
+-			return new ChunkOrientedStepBuilder<Integer, Integer>(jobRepository, 10)
++			ChunkOrientedStepBuilder<Integer, Integer> builder = new ChunkOrientedStepBuilder<Integer, Integer>(
++					jobRepository, 10)
+ 				.reader(new ListItemReader<>(List.of(1)))
+ 				.writer(writer)
+ 				.transactionManager(transactionManager)
+ 				.faultTolerant()
+ 				.retry(OptimisticLockException.class)
+-				.retryLimit(3)
+-				.build();
++				.retryLimit(3);
++			if (skipOptimisticLockExceptions()) {
++				builder.skip(OptimisticLockException.class).skipLimit(10);
++			}
++			return builder.build();
++		}
++
++		protected boolean skipOptimisticLockExceptions() {
++			return false;
++		}
++
++	}
++
++	@Configuration
++	static class OptimisticLockingRetryAndSkipJobConfiguration extends OptimisticLockingJobConfiguration {
++
++		@Override
++		protected boolean skipOptimisticLockExceptions() {
++			return true;
+ 		}
+ 
+ 	}
+

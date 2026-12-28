@@ -1,0 +1,1091 @@
+Issue #5683: Document the transactional behavior of retry in chunk-oriented steps
+Reference: PR #5697 (2026-11-30T11:38:15Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5697
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+index fbd510a196..74ed5aea28 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/step/item/ChunkOrientedStep.java
+@@ -15,9 +15,11 @@
+  */
+ package org.springframework.batch.core.step.item;
+ 
++import java.time.Duration;
+ import java.util.ArrayList;
+ import java.util.LinkedList;
+ import java.util.List;
++import java.util.Objects;
+ import java.util.concurrent.Future;
+ 
+ import io.micrometer.observation.Observation;
+@@ -82,6 +84,7 @@
+ import org.springframework.transaction.support.TransactionSynchronizationManager;
+ import org.springframework.transaction.support.TransactionTemplate;
+ import org.springframework.util.Assert;
++import org.springframework.util.backoff.BackOff;
+ 
+ import static org.springframework.batch.core.BatchConstants.BATCH_STEP_TYPE;
+ import static org.springframework.batch.core.observability.BatchMetrics.METRICS_PREFIX;
+@@ -176,6 +179,8 @@ public class ChunkOrientedStep<I, O> extends AbstractStep {
+ 
+ 	private final RetryTemplate retryTemplate = new RetryTemplate();
+ 
++	private final RetryTemplate chunkWriteRetryTemplate = new RetryTemplate();
++
+ 	private final CompositeRetryListener compositeRetryListener = new CompositeRetryListener();
+ 
+ 	private SkipPolicy skipPolicy = new NeverSkipItemSkipPolicy();
+@@ -389,6 +394,8 @@ public void afterPropertiesSet() throws Exception {
+ 		if (this.faultTolerant) {
+ 			this.retryTemplate.setRetryPolicy(this.retryPolicy);
+ 			this.retryTemplate.setRetryListener(this.compositeRetryListener);
++			this.chunkWriteRetryTemplate.setRetryPolicy(new ChunkWriteRetryPolicy(this.retryPolicy));
++			this.chunkWriteRetryTemplate.setRetryListener(this.compositeRetryListener);
+ 		}
+ 	}
+ 
+@@ -447,34 +454,12 @@ protected void close(ExecutionContext executionContext) throws Exception {
+ 	protected void doExecute(StepExecution stepExecution) throws Exception {
+ 		stepExecution.getExecutionContext().put(BATCH_STEP_TYPE, this.getClass().getName());
+ 		while (this.chunkTracker.get().moreItems() && !interrupted(stepExecution)) {
+-			// process next chunk in its own transaction
+-			this.transactionTemplate.executeWithoutResult(transactionStatus -> {
+-				ChunkTransactionEvent chunkTransactionEvent = new ChunkTransactionEvent(stepExecution.getStepName(),
+-						stepExecution.getId());
+-				chunkTransactionEvent.begin();
+-				markUnknownIfOutcomeIsUnknown(stepExecution);
+-				restoreStateIfNotCommitted(stepExecution, StepExecutionState.of(stepExecution));
+-				StepContribution contribution = stepExecution.createStepContribution();
+-				ChunkTracker<I, O> tracker = this.chunkTracker.get();
+-				boolean scanning = tracker.isScanMode();
+-				processNextChunk(transactionStatus, contribution, stepExecution);
+-
+-				// Skip update during rollback to avoid OptimisticLockingFailureException
+-				if (transactionStatus.isRollbackOnly()) {
+-					// Explicitly mark as locally rollback-only to prevent
+-					// UnexpectedRollbackException when the transaction manager
+-					// (eg JpaTransactionManager) has marked it as globally rollback-only
+-					// (eg after a JPA flush failure) but not locally rollback-only.
+-					transactionStatus.setRollbackOnly();
+-					chunkTransactionEvent.transactionStatus = BatchMetrics.STATUS_ROLLED_BACK;
+-					chunkTransactionEvent.commit();
+-					return;
+-				}
+-
+-				saveState(stepExecution, tracker, scanning);
+-				chunkTransactionEvent.transactionStatus = BatchMetrics.STATUS_COMMITTED;
+-				chunkTransactionEvent.commit();
+-			});
++			if (this.faultTolerant && !this.chunkTracker.get().isScanMode()) {
++				processNextChunkWithRetry(stepExecution);
++			}
++			else {
++				processNextChunkInTransaction(stepExecution);
++			}
+ 			// a scanned item skipped on write is rolled back with its transaction, so the
+ 			// skip is committed in a new transaction, as if the item had been written:
+ 			// otherwise, a restart after the step ended (or the JVM crashed) before the
+@@ -493,6 +478,91 @@ protected void doExecute(StepExecution stepExecution) throws Exception {
+ 		}
+ 	}
+ 
++	/*
++	 * Process the next chunk in its own transaction.
++	 */
++	private void processNextChunkInTransaction(StepExecution stepExecution) {
++		this.transactionTemplate.executeWithoutResult(transactionStatus -> {
++			ChunkTransactionEvent chunkTransactionEvent = new ChunkTransactionEvent(stepExecution.getStepName(),
++					stepExecution.getId());
++			chunkTransactionEvent.begin();
++			markUnknownIfOutcomeIsUnknown(stepExecution);
++			restoreStateIfNotCommitted(stepExecution, StepExecutionState.of(stepExecution));
++			StepContribution contribution = stepExecution.createStepContribution();
++			ChunkTracker<I, O> tracker = this.chunkTracker.get();
++			boolean scanning = tracker.isScanMode();
++			processNextChunk(transactionStatus, contribution, stepExecution);
++
++			// Skip update during rollback to avoid OptimisticLockingFailureException
++			if (transactionStatus.isRollbackOnly()) {
++				// Explicitly mark as locally rollback-only to prevent
++				// UnexpectedRollbackException when the transaction manager
++				// (eg JpaTransactionManager) has marked it as globally rollback-only
++				// (eg after a JPA flush failure) but not locally rollback-only.
++				transactionStatus.setRollbackOnly();
++				chunkTransactionEvent.transactionStatus = BatchMetrics.STATUS_ROLLED_BACK;
++				chunkTransactionEvent.commit();
++				return;
++			}
++
++			saveState(stepExecution, tracker, scanning);
++			chunkTransactionEvent.transactionStatus = BatchMetrics.STATUS_COMMITTED;
++			chunkTransactionEvent.commit();
++		});
++	}
++
++	/*
++	 * Retry a failed chunk write in a new transaction, so that failed attempts are rolled
++	 * back. When the retry is exhausted, scan the chunk if the failure is skippable.
++	 */
++	private void processNextChunkWithRetry(StepExecution stepExecution) throws Exception {
++		ChunkTracker<I, O> tracker = this.chunkTracker.get();
++		Retryable<Void> chunkWrite = new Retryable<>() {
++			@Override
++			public Void execute() throws Throwable {
++				processNextChunkInTransaction(stepExecution);
++				Throwable writeFailure = tracker.consumeWriteFailure();
++				if (writeFailure != null) {
++					throw writeFailure;
++				}
++				return null;
++			}
++
++			@Override
++			public String getName() {
++				return "Retryable write operation";
++			}
++		};
++		try {
++			this.chunkWriteRetryTemplate.execute(chunkWrite);
++		}
++		catch (RetryException retryException) {
++			Throwable cause = retryException.getCause();
++			if (!tracker.isWriteFailure(cause)) {
++				// the chunk failed before or after the write
++				if (cause instanceof Error error) {
++					throw error;
++				}
++				throw (RuntimeException) Objects.requireNonNull(cause);
++			}
++			List<ScanItem<I, O>> failedItems = Objects.requireNonNull(tracker.getWriteRetryItems());
++			long pendingFilterCount = tracker.getPendingFilterCount();
++			if (this.skipPolicy.shouldSkip(cause, -1)) {
++				if (logger.isDebugEnabled()) {
++					logger.debug("Chunk write failed with a skippable exception, entering scan mode "
++							+ "for next transaction", cause);
++				}
++				tracker.enterScanMode(failedItems, pendingFilterCount);
++				return;
++			}
++			logger.error("Chunk write failed with an exception that cannot be skipped", cause);
++			throw new FatalStepExecutionException("Unable to process chunk", retryException);
++		}
++		finally {
++			tracker.writeRetryCompleted();
++		}
++	}
++
+ 	/*
+ 	 * Save the state of the streams and of the step execution for a commit.
+ 	 */
+@@ -650,6 +720,16 @@ private void processChunkConcurrently(TransactionStatus status, StepContribution
+ 				return;
+ 			}
+ 
++			@Nullable List<ScanItem<I, O>> writeRetryItems = tracker.getWriteRetryItems();
++			if (writeRetryItems != null) {
++				logger.debug("Retrying chunk write in new transaction after rollback");
++				// re-processed in the current thread, as during a scan
++				processedChunk = reprocessChunk(writeRetryItems, contribution, scanItems);
++				writeChunk(processedChunk, scanItems, contribution, status);
++				stepExecution.incrementCommitCount();
++				return;
++			}
++
+ 			// read items and submit concurrent item processing tasks
+ 			List<Integer> readPositions = new ArrayList<>();
+ 			for (int i = 0; i < this.chunkSize && this.chunkTracker.get().moreItems(); i++) {
+@@ -693,6 +773,10 @@ private void processChunkConcurrently(TransactionStatus status, StepContribution
+ 		catch (InterruptedException e) {
+ 			status.setRollbackOnly();
+ 			stepExecution.incrementRollbackCount();
++			// thrown by the writer: retried or scanned by processNextChunkWithRetry()
++			if (!scanning && tracker.hasWriteFailure()) {
++				return;
++			}
+ 			stepExecution.setTerminateOnly();
+ 			itemProcessingTasks.forEach(task -> task.cancel(true));
+ 			Thread.currentThread().interrupt();
+@@ -702,12 +786,9 @@ private void processChunkConcurrently(TransactionStatus status, StepContribution
+ 			status.setRollbackOnly();
+ 			stepExecution.incrementRollbackCount();
+ 
+-			// the write of this chunk has just failed with a skippable exception and the
+-			// chunk has been queued for scanning: roll back and start the scan in the
+-			// next transaction. This rollback is an expected part of the skip algorithm
+-			// and not a step failure, so it is only reported at debug level.
+-			if (!scanning && tracker.isScanMode()) {
+-				logger.debug("Chunk transaction rolled back, scan will execute in next transaction");
++			// retried or scanned in a new transaction by processNextChunkWithRetry()
++			if (!scanning && tracker.hasWriteFailure()) {
++				logger.debug("Chunk transaction rolled back after a write failure");
+ 				return;
+ 			}
+ 
+@@ -763,13 +844,21 @@ private void processChunkSequentially(TransactionStatus status, StepContribution
+ 				return;
+ 			}
+ 
+-			List<Integer> readPositions = new ArrayList<>();
+-			inputChunk = readChunk(contribution, readPositions);
+-			if (inputChunk.isEmpty()) {
+-				return;
++			@Nullable List<ScanItem<I, O>> writeRetryItems = tracker.getWriteRetryItems();
++			if (writeRetryItems != null) {
++				logger.debug("Retrying chunk write in new transaction after rollback");
++				compositeChunkListener.beforeChunk(new Chunk<>(writeRetryItems.stream().map(ScanItem::input).toList()));
++				processedChunk = reprocessChunk(writeRetryItems, contribution, scanItems);
++			}
++			else {
++				List<Integer> readPositions = new ArrayList<>();
++				inputChunk = readChunk(contribution, readPositions);
++				if (inputChunk.isEmpty()) {
++					return;
++				}
++				compositeChunkListener.beforeChunk(inputChunk);
++				processedChunk = processChunk(inputChunk, readPositions, contribution, scanItems);
+ 			}
+-			compositeChunkListener.beforeChunk(inputChunk);
+-			processedChunk = processChunk(inputChunk, readPositions, contribution, scanItems);
+ 			writeChunk(processedChunk, scanItems, contribution, status);
+ 			compositeChunkListener.afterChunk(processedChunk);
+ 			stepExecution.incrementCommitCount();
+@@ -778,13 +867,10 @@ private void processChunkSequentially(TransactionStatus status, StepContribution
+ 			status.setRollbackOnly();
+ 			stepExecution.incrementRollbackCount();
+ 
+-			// the write of this chunk has just failed with a skippable exception and the
+-			// chunk has been queued for scanning: roll back and start the scan in the
+-			// next transaction. This rollback is an expected part of the skip algorithm
+-			// and not a step failure, so it is only reported at debug level.
+-			if (!scanning && tracker.isScanMode()) {
++			// retried or scanned in a new transaction by processNextChunkWithRetry()
++			if (!scanning && tracker.hasWriteFailure()) {
+ 				notifyChunkError(e, processedChunk);
+-				logger.debug("Chunk transaction rolled back, scan will execute in next transaction");
++				logger.debug("Chunk transaction rolled back after a write failure");
+ 				return;
+ 			}
+ 
+@@ -953,6 +1039,22 @@ private Chunk<O> processChunk(Chunk<I> chunk, List<Integer> readPositions, StepC
+ 		return processedChunk;
+ 	}
+ 
++	/*
++	 * Re-process the items of a retried chunk write, as during a scan.
++	 */
++	private Chunk<O> reprocessChunk(List<ScanItem<I, O>> items, StepContribution contribution,
++			List<ScanItem<I, O>> scanItems) throws Exception {
++		Chunk<O> processedChunk = new Chunk<>();
++		for (ScanItem<I, O> item : items) {
++			O processedItem = this.processorTransactional ? processItem(item.input(), contribution) : item.output();
++			if (processedItem != null) {
++				processedChunk.add(processedItem);
++				scanItems.add(new ScanItem<>(item.input(), processedItem, item.readPosition()));
++			}
++		}
++		return processedChunk;
++	}
++
+ 	private @Nullable O processItem(I item, StepContribution contribution) throws Exception {
+ 		ItemProcessEvent itemProcessEvent = new ItemProcessEvent(contribution.getStepExecution().getStepName(),
+ 				contribution.getStepExecution().getId());
+@@ -1049,11 +1151,22 @@ private void writeChunk(Chunk<O> chunk, List<ScanItem<I, O>> scanItems, StepCont
+ 					contribution.getStepExecution().getStepName())
+ 			.start();
+ 		chunkWriteEvent.begin();
++		boolean writing = false;
+ 		try (var scope = observation.openScope()) {
+ 			this.compositeItemWriteListener.beforeWrite(chunk);
+-			doWrite(chunk);
+-			// the write may return normally (eg because a retried write attempt no
+-			// longer throws) even though a participant (eg a JPA transaction manager,
++			writing = true;
++			try {
++				doWrite(chunk);
++			}
++			catch (Error error) {
++				if (!this.faultTolerant) {
++					throw error;
++				}
++				throw new WriteError(error);
++			}
++			writing = false;
++			// the write may return normally (eg because the writer swallowed an
++			// exception) even though a participant (eg a JPA transaction manager,
+ 			// after a resource-level failure like an OptimisticLockException) has
+ 			// independently marked the transaction rollback-only: the chunk must not be
+ 			// counted as written in that case
+@@ -1076,23 +1189,14 @@ private void writeChunk(Chunk<O> chunk, List<ScanItem<I, O>> scanItems, StepCont
+ 				logger.error("Chunk write completed but the transaction was independently marked rollback-only",
+ 						exception);
+ 			}
+-			else if (this.faultTolerant && exception instanceof RetryException retryException
+-					&& this.skipPolicy.shouldSkip(retryException.getCause(), -1)) {
+-				// the write failed (after exhausting the retry policy, which may allow
+-				// no retry at all) with an exception the skip policy accepts: queue the
+-				// chunk for scanning so that the offending item can be identified and
+-				// skipped. This is an expected part of the skip algorithm and not a step
+-				// failure, so it is only reported at debug level, and with the exception
+-				// raised by the writer rather than the RetryException wrapping it.
+-				if (logger.isDebugEnabled()) {
+-					logger.debug("Chunk write failed with a skippable exception, entering scan mode "
+-							+ "for next transaction", retryException.getCause());
+-				}
++			else if (this.faultTolerant && writing) {
+ 				// Without synchronization the filter contribution is already retained on
+ 				// rollback.
+ 				long pendingFilterCount = TransactionSynchronizationManager.isSynchronizationActive()
+ 						? contribution.getFilterCount() : 0;
+-				this.chunkTracker.get().enterScanMode(scanItems, pendingFilterCount);
++				Throwable writeFailure = (exception instanceof WriteError) ? exception.getCause() : exception;
++				this.chunkTracker.get()
++					.writeFailed(Objects.requireNonNull(writeFailure), scanItems, pendingFilterCount);
+ 			}
+ 			else {
+ 				logger.error("Chunk write failed with an exception that cannot be skipped");
+@@ -1106,24 +1210,8 @@ else if (this.faultTolerant && exception instanceof RetryException retryExceptio
+ 	}
+ 
+ 	private void doWrite(Chunk<O> chunk) throws Exception {
+-		if (this.faultTolerant) {
+-			Retryable<Void> retryableWrite = new Retryable<>() {
+-				@Override
+-				public Void execute() throws Throwable {
+-					itemWriter.write(chunk);
+-					return null;
+-				}
+-
+-				@Override
+-				public String getName() {
+-					return "Retryable write operation";
+-				}
+-			};
+-			this.retryTemplate.execute(retryableWrite);
+-		}
+-		else {
+-			this.itemWriter.write(chunk);
+-		}
++		// retried in a new transaction by processNextChunkWithRetry()
++		this.itemWriter.write(chunk);
+ 	}
+ 
+ 	/*
+@@ -1202,6 +1290,35 @@ private boolean isConcurrent() {
+ 		return this.taskExecutor != null;
+ 	}
+ 
++	/*
++	 * Retry only write failures, as the given policy does. A retried attempt that fails
++	 * before or after the write is not retried.
++	 */
++	private class ChunkWriteRetryPolicy implements RetryPolicy {
++
++		private final RetryPolicy delegate;
++
++		ChunkWriteRetryPolicy(RetryPolicy delegate) {
++			this.delegate = delegate;
++		}
++
++		@Override
++		public boolean shouldRetry(Throwable throwable) {
++			return chunkTracker.get().isWriteFailure(throwable) && this.delegate.shouldRetry(throwable);
++		}
++
++		@Override
++		public Duration getTimeout() {
++			return this.delegate.getTimeout();
++		}
++
++		@Override
++		public BackOff getBackOff() {
++			return this.delegate.getBackOff();
++		}
++
++	}
++
+ 	/*
+ 	 * Signals that a write returned normally while the transaction it ran in had already
+ 	 * been independently marked rollback-only by a participant (eg a JPA transaction
+@@ -1210,6 +1327,18 @@ private boolean isConcurrent() {
+ 	 * same failure handling as a write that threw, so that the chunk is never counted as
+ 	 * committed.
+ 	 */
++	/*
++	 * Wraps an Error thrown by the writer, so that the chunk is rolled back like after
++	 * any write failure. The Error itself is retried or skipped.
++	 */
++	private static class WriteError extends RuntimeException {
++
++		WriteError(Error error) {
++			super(error);
++		}
++
++	}
++
+ 	private static class SilentlyRolledBackException extends RuntimeException {
+ 
+ 		SilentlyRolledBackException(String message) {
+@@ -1297,6 +1426,12 @@ static <T, U> ChunkTracker<T, U> create() {
+ 
+ 		private long pendingFilterCount;
+ 
++		@Nullable private List<ScanItem<I, O>> writeRetryItems;
++
++		@Nullable private Throwable writeFailure;
++
++		@Nullable private Throwable lastWriteFailure;
++
+ 		void init() {
+ 			this.moreItems = true;
+ 			this.scanMode = false;
+@@ -1305,6 +1440,50 @@ void init() {
+ 			this.lastScannedReadPosition = 0;
+ 			this.scannedItemSkipped = false;
+ 			this.pendingFilterCount = 0;
++			this.writeRetryItems = null;
++			this.writeFailure = null;
++			this.lastWriteFailure = null;
++		}
++
++		/*
++		 * Keep the items of the last failed attempt for the next one and the scan, and
++		 * the items filtered out by all attempts.
++		 */
++		void writeFailed(Throwable exception, List<ScanItem<I, O>> scanItems, long filterCount) {
++			this.writeFailure = exception;
++			this.pendingFilterCount = (this.writeRetryItems == null) ? filterCount
++					: this.pendingFilterCount + filterCount;
++			this.writeRetryItems = List.copyOf(scanItems);
++		}
++
++		boolean hasWriteFailure() {
++			return this.writeFailure != null;
++		}
++
++		@Nullable Throwable consumeWriteFailure() {
++			Throwable exception = this.writeFailure;
++			if (exception != null) {
++				this.lastWriteFailure = exception;
++			}
++			this.writeFailure = null;
++			return exception;
++		}
++
++		boolean isWriteFailure(@Nullable Throwable throwable) {
++			return throwable != null && throwable == this.lastWriteFailure;
++		}
++
++		/*
++		 * The items of the chunk write being retried, if any.
++		 */
++		@Nullable List<ScanItem<I, O>> getWriteRetryItems() {
++			return this.writeRetryItems;
++		}
++
++		void writeRetryCompleted() {
++			this.writeRetryItems = null;
++			this.writeFailure = null;
++			this.lastWriteFailure = null;
+ 		}
+ 
+ 		/*
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepFaultToleranceJpaIntegrationTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepFaultToleranceJpaIntegrationTests.java
+index 4edc5f8b4f..1f08623744 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepFaultToleranceJpaIntegrationTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepFaultToleranceJpaIntegrationTests.java
+@@ -63,6 +63,7 @@
+  * JPA setup.
+  *
+  * @author Mahmoud Ben Hassine
++ * @author Kim ByeongChang
+  */
+ public class ChunkOrientedStepFaultToleranceJpaIntegrationTests {
+ 
+@@ -91,21 +92,40 @@ void testFaultTolerantChunkOrientedStep() throws Exception {
+ 		Assertions.assertEquals(4, JdbcTestUtils.countRowsInTable(jdbcTemplate, "person_target"));
+ 	}
+ 
++	/*
++	 * A write failure that marks the transaction rollback-only is retried in a new
++	 * transaction.
++	 */
++	@Test
++	void testRetriedWriteRecoversInNewTransactionAfterOptimisticLockFailure() throws Exception {
++		// given: the first flush fails with an OptimisticLockException
++		ApplicationContext context = optimisticLockingContext(false);
++		JobOperator jobOperator = context.getBean(JobOperator.class);
++		Job job = context.getBean(Job.class);
++		JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++		jdbcTemplate.update("insert into person_target (id, name, version) values (1, 'v1', 0)");
++
++		// when
++		JobExecution jobExecution = jobOperator.start(job, new JobParameters());
++
++		// then
++		StepExecution stepExecution = jobExecution.getStepExecutions().iterator().next();
++		Assertions.assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++		Assertions.assertEquals(1, stepExecution.getWriteCount());
++		Assertions.assertEquals(1, stepExecution.getCommitCount());
++		Assertions.assertEquals(1, stepExecution.getRollbackCount());
++		String persistedName = jdbcTemplate.queryForObject("select name from person_target where id = 1", String.class);
++		Assertions.assertEquals("v2", persistedName);
++	}
++
+ 	/*
+ 	 * Regression test for https://github.com/spring-projects/spring-batch/issues/5509: a
+-	 * retry configured for an exception that marks the transaction rollback-only (eg an
+-	 * OptimisticLockException raised by a JPA flush) is retried in place, in the same
+-	 * transaction. If the retried write no longer throws (because the persistence context
+-	 * already reflects the failed attempt, so there is nothing left to flush), the chunk
+-	 * write must not be counted as written and committed: the transaction it ran in is
+-	 * still rolled back, so the step must fail instead of silently discarding the write.
++	 * write that returns normally on a rollback-only transaction fails the step.
+ 	 */
+ 	@Test
+-	void testChunkFailsWhenInPlaceRetrySucceedsOnAnAlreadyDoomedTransaction() throws Exception {
+-		// given: a row that a concurrent process will update between the writer's read
+-		// and its flush, so that the writer's own flush fails with an
+-		// OptimisticLockException and marks the transaction rollback-only
+-		ApplicationContext context = new AnnotationConfigApplicationContext(OptimisticLockingJobConfiguration.class);
++	void testChunkFailsWhenWriteReturnsNormallyOnAnAlreadyDoomedTransaction() throws Exception {
++		// given
++		ApplicationContext context = optimisticLockingContext(true);
+ 		JobOperator jobOperator = context.getBean(JobOperator.class);
+ 		Job job = context.getBean(Job.class);
+ 		JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
+@@ -114,9 +134,7 @@ void testChunkFailsWhenInPlaceRetrySucceedsOnAnAlreadyDoomedTransaction() throws
+ 		// when
+ 		JobExecution jobExecution = jobOperator.start(job, new JobParameters());
+ 
+-		// then: the in-place retry "succeeds" without an exception, but the transaction
+-		// it ran in is rolled back, so the step must fail instead of reporting COMPLETED
+-		// for a write that was never actually persisted
++		// then
+ 		StepExecution stepExecution = jobExecution.getStepExecutions().iterator().next();
+ 		Assertions.assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
+ 		Assertions.assertEquals(0, stepExecution.getWriteCount());
+@@ -126,6 +144,14 @@ void testChunkFailsWhenInPlaceRetrySucceedsOnAnAlreadyDoomedTransaction() throws
+ 		Assertions.assertEquals("v1", persistedName);
+ 	}
+ 
++	private static ApplicationContext optimisticLockingContext(boolean swallowFlushFailure) {
++		AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
++		context.registerBean("swallowFlushFailure", Boolean.class, () -> swallowFlushFailure);
++		context.register(OptimisticLockingJobConfiguration.class);
++		context.refresh();
++		return context;
++	}
++
+ 	@Configuration
+ 	@EnableBatchProcessing
+ 	@EnableJdbcJobRepository
+@@ -163,7 +189,7 @@ public Job job(JobRepository jobRepository, Step step) {
+ 
+ 		@Bean
+ 		public Step step(JobRepository jobRepository, JpaTransactionManager transactionManager,
+-				EntityManagerFactory entityManagerFactory, JdbcTemplate jdbcTemplate) {
++				EntityManagerFactory entityManagerFactory, JdbcTemplate jdbcTemplate, Boolean swallowFlushFailure) {
+ 			AtomicInteger writeInvocations = new AtomicInteger();
+ 			ItemWriter<Integer> writer = chunk -> {
+ 				EntityManager entityManager = EntityManagerFactoryUtils
+@@ -178,10 +204,16 @@ public Step step(JobRepository jobRepository, JpaTransactionManager transactionM
+ 				}
+ 				// attempt 1: flush throws OptimisticLockException and marks the
+ 				// transaction rollback-only
+-				// attempt 2 (in-place retry, same transaction): the entity is no longer
+-				// dirty, so this does not throw, even though the transaction is
+-				// already doomed
+-				entityManager.flush();
++				// attempt 2 (new transaction): the entity is reloaded, so the flush
++				// succeeds
++				try {
++					entityManager.flush();
++				}
++				catch (OptimisticLockException exception) {
++					if (!swallowFlushFailure) {
++						throw exception;
++					}
++				}
+ 			};
+ 			return new ChunkOrientedStepBuilder<Integer, Integer>(jobRepository, 10)
+ 				.reader(new ListItemReader<>(List.of(1)))
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepWriteRetryRollbackIntegrationTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepWriteRetryRollbackIntegrationTests.java
+new file mode 100644
+index 0000000000..b570b690cc
+--- /dev/null
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepWriteRetryRollbackIntegrationTests.java
+@@ -0,0 +1,450 @@
++/*
++ * Copyright 2026-present the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.springframework.batch.core.step.item;
++
++import java.time.Duration;
++import java.util.List;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.atomic.AtomicInteger;
++import javax.sql.DataSource;
++
++import org.junit.jupiter.api.Test;
++
++import org.springframework.batch.core.BatchStatus;
++import org.springframework.batch.core.configuration.annotation.EnableBatchProcessing;
++import org.springframework.batch.core.configuration.annotation.EnableJdbcJobRepository;
++import org.springframework.batch.core.job.JobExecution;
++import org.springframework.batch.core.job.builder.JobBuilder;
++import org.springframework.batch.core.job.parameters.JobParameters;
++import org.springframework.batch.core.launch.JobOperator;
++import org.springframework.batch.core.listener.ItemWriteListener;
++import org.springframework.batch.core.repository.JobRepository;
++import org.springframework.batch.core.step.StepExecution;
++import org.springframework.batch.core.step.builder.ChunkOrientedStepBuilder;
++import org.springframework.batch.infrastructure.item.Chunk;
++import org.springframework.batch.infrastructure.item.ItemWriter;
++import org.springframework.batch.infrastructure.item.support.ListItemReader;
++import org.springframework.batch.infrastructure.support.DatabaseType;
++import org.springframework.context.ApplicationContext;
++import org.springframework.context.annotation.AnnotationConfigApplicationContext;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.core.retry.RetryListener;
++import org.springframework.core.retry.RetryPolicy;
++import org.springframework.core.retry.Retryable;
++import org.springframework.core.task.SimpleAsyncTaskExecutor;
++import org.springframework.dao.TransientDataAccessResourceException;
++import org.springframework.jdbc.core.JdbcTemplate;
++import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
++import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
++import org.springframework.jdbc.support.JdbcTransactionManager;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertInstanceOf;
++
++/**
++ * Tests that failed write attempts of a fault-tolerant {@link ChunkOrientedStep} are
++ * rolled back.
++ *
++ * @author Kim ByeongChang
++ */
++class ChunkOrientedStepWriteRetryRollbackIntegrationTests {
++
++	@Test
++	void failedWriteAttemptsAreNotCommittedInSequentialStep() throws Exception {
++		assertOnlySuccessfulAttemptIsCommitted(false);
++	}
++
++	@Test
++	void failedWriteAttemptsAreNotCommittedInConcurrentStep() throws Exception {
++		assertOnlySuccessfulAttemptIsCommitted(true);
++	}
++
++	private void assertOnlySuccessfulAttemptIsCommitted(boolean concurrent) throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context)
++				.writer(insertingWriter(jdbcTemplate, attempts, 2));
++			if (concurrent) {
++				stepBuilder.taskExecutor(new SimpleAsyncTaskExecutor());
++			}
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++			assertEquals(3, attempts.get());
++			assertEquals(5, stepExecution.getReadCount());
++			assertEquals(5, stepExecution.getWriteCount());
++			assertEquals(1, stepExecution.getCommitCount());
++			assertEquals(2, stepExecution.getRollbackCount());
++			assertEquals(List.of(1, 2, 3, 4, 5), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void retriedWriteReprocessesItemsThatWereNotFilteredOut() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			List<Integer> processed = new CopyOnWriteArrayList<>();
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context).processor(item -> {
++				processed.add(item);
++				return item == 3 ? null : item;
++			}).writer(insertingWriter(jdbcTemplate, attempts, 2));
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++			// each retry re-processes the items that were not filtered out
++			assertEquals(List.of(1, 2, 3, 4, 5, 1, 2, 4, 5, 1, 2, 4, 5), processed);
++			assertEquals(5, stepExecution.getReadCount());
++			assertEquals(1, stepExecution.getFilterCount());
++			assertEquals(4, stepExecution.getWriteCount());
++			assertEquals(List.of(1, 2, 4, 5), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void retriedWriteDoesNotReprocessItemsWithNonTransactionalProcessor() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			List<Integer> processed = new CopyOnWriteArrayList<>();
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context).processor(item -> {
++				processed.add(item);
++				return item == 3 ? null : item;
++			}).processorNonTransactional().writer(insertingWriter(jdbcTemplate, attempts, 2));
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++			assertEquals(List.of(1, 2, 3, 4, 5), processed);
++			assertEquals(1, stepExecution.getFilterCount());
++			assertEquals(4, stepExecution.getWriteCount());
++			assertEquals(List.of(1, 2, 4, 5), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void exhaustedWriteRetryScansChunkWithoutCommittingFailedAttempts() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			ItemWriter<Integer> writer = chunk -> {
++				for (Integer item : chunk) {
++					jdbcTemplate.update("insert into target (item) values (?)", item);
++				}
++				if (chunk.getItems().contains(3)) {
++					throw new TransientDataAccessResourceException("failure on item 3");
++				}
++			};
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context).writer(writer)
++				.skip(TransientDataAccessResourceException.class)
++				.skipLimit(1);
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++			assertEquals(4, stepExecution.getWriteCount());
++			assertEquals(1, stepExecution.getWriteSkipCount());
++			assertEquals(List.of(1, 2, 4, 5), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void exhaustedWriteRetryWithNonSkippableExceptionFailsStepWithoutCommittingFailedAttempts() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context)
++				.writer(insertingWriter(jdbcTemplate, attempts, Integer.MAX_VALUE));
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
++			assertEquals(3, attempts.get());
++			assertEquals(0, stepExecution.getWriteCount());
++			assertEquals(0, stepExecution.getCommitCount());
++			assertEquals(3, stepExecution.getRollbackCount());
++			assertEquals(List.of(), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void writeListenerFailureIsNotRetried() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context)
++				.writer(insertingWriter(jdbcTemplate, attempts, 0))
++				.listener(new ItemWriteListener<Integer>() {
++					@Override
++					public void afterWrite(Chunk<? extends Integer> items) {
++						throw new TransientDataAccessResourceException("listener failure");
++					}
++				});
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
++			assertEquals(1, attempts.get());
++			assertEquals(List.of(), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void retriedAttemptFailingInProcessingFailsStepWithoutRetrySuccess() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			AtomicInteger processed = new AtomicInteger();
++			List<String> retrySuccesses = new CopyOnWriteArrayList<>();
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context).processor(item -> {
++				// fails when the items are re-processed for the first retry
++				if (processed.incrementAndGet() > 5) {
++					throw new IllegalStateException("processing failure");
++				}
++				return item;
++			}).writer(insertingWriter(jdbcTemplate, attempts, 1)).retryListener(new RetryListener() {
++				@Override
++				public void onRetrySuccess(RetryPolicy retryPolicy, Retryable<?> retryable, Object result) {
++					retrySuccesses.add(retryable.getName());
++				}
++			});
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
++			assertEquals(1, attempts.get());
++			assertEquals(List.of(), retrySuccesses);
++			assertEquals(List.of(), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void itemSkippedInProcessingDuringRetryIsNotProcessedAgain() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			List<Integer> processed = new CopyOnWriteArrayList<>();
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context).processor(item -> {
++				processed.add(item);
++				// item 3 is skipped when it is re-processed for the first retry
++				if (item == 3 && processed.size() > 5) {
++					throw new IllegalStateException("processing failure");
++				}
++				return item;
++			}).writer(insertingWriter(jdbcTemplate, attempts, 2)).skip(IllegalStateException.class).skipLimit(1);
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++			assertEquals(List.of(1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 4, 5), processed);
++			assertEquals(1, stepExecution.getProcessSkipCount());
++			assertEquals(4, stepExecution.getWriteCount());
++			assertEquals(List.of(1, 2, 4, 5), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void retryTimeoutIncludesFirstAttempt() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			ItemWriter<Integer> slowFailingWriter = chunk -> {
++				attempts.incrementAndGet();
++				Thread.sleep(300);
++				throw new TransientDataAccessResourceException("transient failure");
++			};
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context).writer(slowFailingWriter)
++				.retryPolicy(RetryPolicy.builder()
++					.maxRetries(2)
++					.delay(Duration.ZERO)
++					.timeout(Duration.ofMillis(100))
++					.includes(TransientDataAccessResourceException.class)
++					.build());
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
++			assertEquals(1, attempts.get());
++			assertEquals(List.of(), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void errorThrownByWriterIsRetried() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			ItemWriter<Integer> writer = chunk -> {
++				for (Integer item : chunk) {
++					jdbcTemplate.update("insert into target (item) values (?)", item);
++				}
++				if (attempts.incrementAndGet() == 1) {
++					throw new AssertionError("error on first attempt");
++				}
++			};
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context).writer(writer)
++				.retryPolicy(RetryPolicy.builder()
++					.maxRetries(2)
++					.delay(Duration.ZERO)
++					.includes(AssertionError.class)
++					.build());
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++			assertEquals(2, attempts.get());
++			assertEquals(List.of(1, 2, 3, 4, 5), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void interruptedExceptionThrownByWriterIsRetriedInConcurrentStep() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
++			AtomicInteger attempts = new AtomicInteger();
++			ItemWriter<Integer> writer = chunk -> {
++				if (attempts.incrementAndGet() == 1) {
++					throw new InterruptedException("interrupted on first attempt");
++				}
++				for (Integer item : chunk) {
++					jdbcTemplate.update("insert into target (item) values (?)", item);
++				}
++			};
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = stepBuilder(context).writer(writer)
++				.taskExecutor(new SimpleAsyncTaskExecutor())
++				.retryPolicy(RetryPolicy.builder()
++					.maxRetries(2)
++					.delay(Duration.ZERO)
++					.includes(InterruptedException.class)
++					.build());
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.COMPLETED, stepExecution.getStatus());
++			assertEquals(2, attempts.get());
++			assertEquals(List.of(1, 2, 3, 4, 5), targetRows(jdbcTemplate));
++		}
++	}
++
++	@Test
++	void errorThrownByWriterIsNotWrappedInNonFaultTolerantStep() throws Exception {
++		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				JobConfiguration.class)) {
++			List<Exception> writeErrors = new CopyOnWriteArrayList<>();
++			ChunkOrientedStepBuilder<Integer, Integer> stepBuilder = new ChunkOrientedStepBuilder<Integer, Integer>(
++					context.getBean(JobRepository.class), 5)
++				.reader(new ListItemReader<>(List.of(1, 2, 3, 4, 5)))
++				.writer(chunk -> {
++					throw new AssertionError("error");
++				})
++				.transactionManager(context.getBean(JdbcTransactionManager.class))
++				.listener(new ItemWriteListener<Integer>() {
++					@Override
++					public void onWriteError(Exception exception, Chunk<? extends Integer> items) {
++						writeErrors.add(exception);
++					}
++				});
++
++			StepExecution stepExecution = run(context, stepBuilder);
++
++			assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
++			assertInstanceOf(AssertionError.class, stepExecution.getFailureExceptions().get(0));
++			assertEquals(List.of(), writeErrors);
++		}
++	}
++
++	/*
++	 * Inserts the items, then fails on the first {@code failures} calls.
++	 */
++	private static ItemWriter<Integer> insertingWriter(JdbcTemplate jdbcTemplate, AtomicInteger attempts,
++			int failures) {
++		return chunk -> {
++			for (Integer item : chunk) {
++				jdbcTemplate.update("insert into target (item) values (?)", item);
++			}
++			if (attempts.incrementAndGet() <= failures) {
++				throw new TransientDataAccessResourceException("transient failure, attempt " + attempts.get());
++			}
++		};
++	}
++
++	private static ChunkOrientedStepBuilder<Integer, Integer> stepBuilder(ApplicationContext context) {
++		return new ChunkOrientedStepBuilder<Integer, Integer>(context.getBean(JobRepository.class), 5)
++			.reader(new ListItemReader<>(List.of(1, 2, 3, 4, 5)))
++			.transactionManager(context.getBean(JdbcTransactionManager.class))
++			.faultTolerant()
++			.retryPolicy(RetryPolicy.builder()
++				.maxRetries(2)
++				.delay(Duration.ZERO)
++				.includes(TransientDataAccessResourceException.class)
++				.build());
++	}
++
++	private static StepExecution run(ApplicationContext context, ChunkOrientedStepBuilder<Integer, Integer> stepBuilder)
++			throws Exception {
++		JobRepository jobRepository = context.getBean(JobRepository.class);
++		JobExecution jobExecution = context.getBean(JobOperator.class)
++			.start(new JobBuilder("job", jobRepository).start(stepBuilder.build()).build(), new JobParameters());
++		return jobExecution.getStepExecutions().iterator().next();
++	}
++
++	private static List<Integer> targetRows(JdbcTemplate jdbcTemplate) {
++		return jdbcTemplate.queryForList("select item from target order by item", Integer.class);
++	}
++
++	@Configuration
++	@EnableBatchProcessing
++	@EnableJdbcJobRepository
++	static class JobConfiguration {
++
++		@Bean
++		public DataSource dataSource() {
++			return new EmbeddedDatabaseBuilder().setType(EmbeddedDatabaseType.H2)
++				.addScript(DatabaseType.H2.getProductSchemaDrop())
++				.addScript(DatabaseType.H2.getProductSchema())
++				.generateUniqueName(true)
++				.build();
++		}
++
++		@Bean
++		public JdbcTransactionManager transactionManager(DataSource dataSource) {
++			return new JdbcTransactionManager(dataSource);
++		}
++
++		@Bean
++		public JdbcTemplate jdbcTemplate(DataSource dataSource) {
++			JdbcTemplate jdbcTemplate = new JdbcTemplate(dataSource);
++			jdbcTemplate.execute("create table target (item int)");
++			return jdbcTemplate;
++		}
++
++	}
++
++}
+diff --git a/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/retry-logic.adoc b/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/retry-logic.adoc
+index f4d3e240d5..d1a8b35b3b 100644
+--- a/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/retry-logic.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/retry-logic.adoc
+@@ -62,6 +62,17 @@ In XML, retry should be configured as follows:
+ The `Step` allows a limit for the number of times an individual item can be retried and a
+ list of exceptions that are "`retryable`".
+ 
++[[retryLogicAndTransactions]]
++== Retry and Transactions
++
++When the `ItemWriter` fails with a retryable exception, the chunk transaction is rolled
++back and the chunk is written again in a new transaction, so only the successful attempt
++is committed. The items are not read again, and are re-processed unless the
++`ItemProcessor` is non-transactional. When the retry is exhausted, the chunk is scanned if
++the exception is skippable, and the step fails otherwise.
++
++Failed reads and `ItemProcessor` calls are retried in the current transaction.
++
+ [[retryLogicAndReaders]]
+ == Retry and `ItemReader`
+ 
+
