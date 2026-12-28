@@ -1,0 +1,600 @@
+Issue #4133: Incorrect invocation order of job execution listener in remote partitioning
+Reference: Commit 8c2d5a49f24b (2026-09-10T17:08:24Z)
+URL: https://github.com/spring-projects/spring-batch/commit/8c2d5a49f24b8a2b7bbddb9720068ef0c3a0136a
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc b/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
+index 4632079408..07c7d553e8 100644
+--- a/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
+@@ -505,8 +505,8 @@ public PartitionHandler partitionHandler() {
+ }
+ 
+ @Bean
+-public QueueChannel outboundReplies() {
+-    return new QueueChannel();
++public DirectChannel outboundReplies() {
++    return new DirectChannel();
+ }
+ 
+ @Bean
+@@ -643,9 +643,7 @@ The following example assumes an existing partitioned job and focuses on the
+ <int:aggregator ref="partitionHandler" input-channel="inbound-staging"
+     output-channel="outbound-replies"/>
+ 
+-<int:channel id="outbound-replies">
+-  <int:queue/>
+-</int:channel>
++<int:channel id="outbound-replies"/>
+ 
+ <bean id="stepLocator"
+     class="org.springframework.batch.integration.partition.BeanFactoryStepLocator" />
+diff --git a/spring-batch-integration/src/main/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandler.java b/spring-batch-integration/src/main/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandler.java
+index cc9ebb5006..815795076d 100644
+--- a/spring-batch-integration/src/main/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandler.java
++++ b/spring-batch-integration/src/main/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandler.java
+@@ -19,8 +19,12 @@
+ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Set;
++import java.util.concurrent.BlockingQueue;
+ import java.util.concurrent.Callable;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ConcurrentMap;
+ import java.util.concurrent.Future;
++import java.util.concurrent.LinkedBlockingQueue;
+ import java.util.concurrent.TimeUnit;
+ import java.util.stream.Collectors;
+ 
+@@ -37,16 +41,17 @@
+ import org.springframework.batch.infrastructure.poller.DirectPoller;
+ import org.springframework.batch.infrastructure.poller.Poller;
+ import org.springframework.beans.factory.InitializingBean;
++import org.springframework.integration.IntegrationMessageHeaderAccessor;
+ import org.springframework.integration.MessageTimeoutException;
+ import org.springframework.integration.annotation.Aggregator;
+ import org.springframework.integration.annotation.MessageEndpoint;
+ import org.springframework.integration.annotation.Payloads;
+-import org.springframework.integration.channel.QueueChannel;
++import org.springframework.integration.channel.DirectChannel;
+ import org.springframework.integration.core.MessagingTemplate;
+ import org.springframework.integration.support.MessageBuilder;
+ import org.springframework.messaging.Message;
+ import org.springframework.messaging.MessageChannel;
+-import org.springframework.messaging.PollableChannel;
++import org.springframework.messaging.SubscribableChannel;
+ import org.springframework.util.Assert;
+ import org.springframework.util.CollectionUtils;
+ 
+@@ -66,16 +71,14 @@
+  * requests to the workers, the worker's responses can be obtained in one of two ways:
+  * <ul>
+  * <li>A reply channel - Workers will respond with messages that will be aggregated via
+- * this component.</li>
++ * this component. Replies are demultiplexed by correlation id (the manager
++ * {@link JobExecution} id and step name), so that this component can be shared safely
++ * across concurrent job executions.</li>
+  * <li>Polling the job repository - Since the state of each worker is maintained
+  * independently within the job repository, we can poll the store to determine the state
+  * without the need of the workers to formally respond.</li>
+  * </ul>
+  *
+- * Note: The reply channel for this is instance based. Sharing this component across
+- * multiple step instances may result in the crossing of messages. It's recommended that
+- * this component be step or job scoped.
+- *
+  * @author Dave Syer
+  * @author Will Schipp
+  * @author Michael Minella
+@@ -101,9 +104,16 @@ public class MessageChannelPartitionHandler extends AbstractPartitionHandler imp
+ 	private long timeout = -1;
+ 
+ 	/**
+-	 * pollable channel for the replies
++	 * subscribable channel for the replies
++	 */
++	private SubscribableChannel replyChannel;
++
++	/**
++	 * Pending replies, keyed by correlation id (manager job execution id : step name), so
++	 * that concurrent job executions sharing this handler and its reply channel never
++	 * consume each other's aggregated replies.
+ 	 */
+-	private PollableChannel replyChannel;
++	private final ConcurrentMap<String, BlockingQueue<Message<?>>> pendingReplies = new ConcurrentHashMap<>();
+ 
+ 	@Override
+ 	public void afterPropertiesSet() throws Exception {
+@@ -118,13 +128,25 @@ public void afterPropertiesSet() throws Exception {
+ 		else {
+ 			logger.debug("MessageChannelPartitionHandler is configured to use a reply channel for worker results");
+ 			if (replyChannel == null) {
+-				logger.info("No reply channel configured, using a QueueChannel as the default reply channel.");
+-				replyChannel = new QueueChannel();
++				logger.info("No reply channel configured, using a DirectChannel as the default reply channel.");
++				replyChannel = new DirectChannel();
+ 			}
++			replyChannel.subscribe(this::onReply);
+ 		}
+ 
+ 	}
+ 
++	private void onReply(Message<?> message) {
++		String correlationId = (String) message.getHeaders().get(IntegrationMessageHeaderAccessor.CORRELATION_ID);
++		BlockingQueue<Message<?>> queue = correlationId != null ? this.pendingReplies.get(correlationId) : null;
++		if (queue != null) {
++			queue.offer(message);
++		}
++		else if (logger.isWarnEnabled()) {
++			logger.warn("Received a reply with no matching pending request for correlation id: " + correlationId);
++		}
++	}
++
+ 	/**
+ 	 * When using job repository polling, the time limit to wait.
+ 	 * @param timeout milliseconds to wait, defaults to -1 (no timeout).
+@@ -188,17 +210,27 @@ public List<?> aggregate(@Payloads List<?> messages) {
+ 		return messages;
+ 	}
+ 
+-	public void setReplyChannel(PollableChannel replyChannel) {
++	/**
++	 * The channel on which replies from workers are expected. Must be a
++	 * {@link SubscribableChannel} so that this component can demultiplex replies by
++	 * correlation id instead of blindly dequeuing from a shared, FIFO
++	 * {@link org.springframework.messaging.PollableChannel}, which can hand a reply
++	 * belonging to one job execution to the manager thread of a different, concurrently
++	 * running job execution sharing this handler.
++	 * @param replyChannel the reply channel to set
++	 */
++	public void setReplyChannel(SubscribableChannel replyChannel) {
+ 		this.replyChannel = replyChannel;
+ 	}
+ 
+ 	/**
+ 	 * Sends {@link StepExecutionRequest} objects to the request channel of the
+ 	 * {@link MessagingTemplate}, and then receives the result back as a list of
+-	 * {@link StepExecution} on a reply channel. Use the {@link #aggregate(List)} method
+-	 * as an aggregator of the individual remote replies. The receive timeout needs to be
+-	 * set realistically in the {@link MessagingTemplate} <b>and</b> the aggregator, so
+-	 * that there is a good chance of all work being done.
++	 * {@link StepExecution}, demultiplexed by correlation id from the reply channel. Use
++	 * the {@link #aggregate(List)} method as an aggregator of the individual remote
++	 * replies. The receive timeout needs to be set realistically in the
++	 * {@link MessagingTemplate} <b>and</b> the aggregator, so that there is a good chance
++	 * of all work being done.
+ 	 *
+ 	 * @see PartitionHandler#handle(StepExecutionSplitter, StepExecution)
+ 	 */
+@@ -210,23 +242,33 @@ protected Set<StepExecution> doHandle(StepExecution managerStepExecution,
+ 			return partitionStepExecutions;
+ 		}
+ 
+-		int count = 0;
+-
+ 		long jobExecutionId = managerStepExecution.getJobExecution().getId();
+-		for (StepExecution stepExecution : partitionStepExecutions) {
+-			Message<StepExecutionRequest> request = createMessage(count++, partitionStepExecutions.size(),
+-					new StepExecutionRequest(stepName, stepExecution.getId()), jobExecutionId, replyChannel);
+-			if (logger.isDebugEnabled()) {
+-				logger.debug("Sending request: " + request);
+-			}
+-			messagingGateway.send(request);
+-		}
++		String correlationId = jobExecutionId + ":" + stepName;
+ 
+ 		if (!pollRepositoryForResults) {
+-			return receiveReplies(replyChannel);
++			this.pendingReplies.put(correlationId, new LinkedBlockingQueue<>(1));
+ 		}
+-		else {
+-			return pollReplies(managerStepExecution, partitionStepExecutions);
++
++		try {
++			int count = 0;
++			for (StepExecution stepExecution : partitionStepExecutions) {
++				Message<StepExecutionRequest> request = createMessage(count++, partitionStepExecutions.size(),
++						new StepExecutionRequest(stepName, stepExecution.getId()), correlationId);
++				if (logger.isDebugEnabled()) {
++					logger.debug("Sending request: " + request);
++				}
++				messagingGateway.send(request);
++			}
++
++			if (!pollRepositoryForResults) {
++				return receiveReplies(correlationId);
++			}
++			else {
++				return pollReplies(managerStepExecution, partitionStepExecutions);
++			}
++		}
++		finally {
++			this.pendingReplies.remove(correlationId);
+ 		}
+ 	}
+ 
+@@ -266,9 +308,10 @@ private Set<StepExecution> pollReplies(StepExecution managerStepExecution, final
+ 	}
+ 
+ 	@SuppressWarnings("unchecked")
+-	private Set<StepExecution> receiveReplies(PollableChannel currentReplyChannel) {
+-		Message<Collection<StepExecution>> message = (Message<Collection<StepExecution>>) messagingGateway
+-			.receive(currentReplyChannel);
++	private Set<StepExecution> receiveReplies(String correlationId) throws InterruptedException {
++		BlockingQueue<Message<?>> queue = this.pendingReplies.get(correlationId);
++		long receiveTimeout = this.messagingGateway.getReceiveTimeout();
++		Message<?> message = receiveTimeout >= 0 ? queue.poll(receiveTimeout, TimeUnit.MILLISECONDS) : queue.take();
+ 
+ 		if (message == null) {
+ 			throw new MessageTimeoutException("Timeout occurred before all partitions returned");
+@@ -277,16 +320,16 @@ else if (logger.isDebugEnabled()) {
+ 			logger.debug("Received replies: " + message);
+ 		}
+ 
+-		Collection<StepExecution> payload = message.getPayload();
+-		return payload instanceof Set ? (Set<StepExecution>) payload : new HashSet<>(message.getPayload());
++		Collection<StepExecution> payload = (Collection<StepExecution>) message.getPayload();
++		return payload instanceof Set ? (Set<StepExecution>) payload : new HashSet<>(payload);
+ 	}
+ 
+ 	private Message<StepExecutionRequest> createMessage(int sequenceNumber, int sequenceSize,
+-			StepExecutionRequest stepExecutionRequest, long jobExecutionId, PollableChannel replyChannel) {
++			StepExecutionRequest stepExecutionRequest, String correlationId) {
+ 		return MessageBuilder.withPayload(stepExecutionRequest)
+ 			.setSequenceNumber(sequenceNumber)
+ 			.setSequenceSize(sequenceSize)
+-			.setCorrelationId(jobExecutionId + ":" + stepExecutionRequest.getStepName())
++			.setCorrelationId(correlationId)
+ 			.setReplyChannel(replyChannel)
+ 			.build();
+ 	}
+diff --git a/spring-batch-integration/src/main/java/org/springframework/batch/integration/partition/RemotePartitioningManagerStepBuilder.java b/spring-batch-integration/src/main/java/org/springframework/batch/integration/partition/RemotePartitioningManagerStepBuilder.java
+index f1faa7b908..f5f0bf138f 100644
+--- a/spring-batch-integration/src/main/java/org/springframework/batch/integration/partition/RemotePartitioningManagerStepBuilder.java
++++ b/spring-batch-integration/src/main/java/org/springframework/batch/integration/partition/RemotePartitioningManagerStepBuilder.java
+@@ -27,13 +27,13 @@
+ import org.springframework.batch.core.step.builder.StepBuilder;
+ import org.springframework.beans.factory.BeanCreationException;
+ import org.springframework.beans.factory.BeanFactory;
+-import org.springframework.integration.channel.QueueChannel;
++import org.springframework.integration.channel.DirectChannel;
+ import org.springframework.integration.core.MessagingTemplate;
+ import org.springframework.integration.dsl.IntegrationFlow;
+ import org.springframework.integration.dsl.StandardIntegrationFlow;
+ import org.springframework.integration.dsl.context.IntegrationFlowContext;
+ import org.springframework.messaging.MessageChannel;
+-import org.springframework.messaging.PollableChannel;
++import org.springframework.messaging.SubscribableChannel;
+ import org.springframework.util.Assert;
+ 
+ /**
+@@ -193,7 +193,7 @@ public Step build() {
+ 			partitionHandler.setTimeout(this.timeout);
+ 		}
+ 		else {
+-			PollableChannel replies = new QueueChannel();
++			SubscribableChannel replies = new DirectChannel();
+ 			partitionHandler.setReplyChannel(replies);
+ 			if (this.beanFactory != null) {
+ 				StandardIntegrationFlow standardIntegrationFlow = IntegrationFlow.from(this.inputChannel)
+diff --git a/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandlerConcurrencyTests.java b/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandlerConcurrencyTests.java
+new file mode 100644
+index 0000000000..a86400108d
+--- /dev/null
++++ b/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandlerConcurrencyTests.java
+@@ -0,0 +1,169 @@
++/*
++ * Copyright 2026-present the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.springframework.batch.integration.partition;
++
++import java.util.HashSet;
++import java.util.Set;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
++import java.util.concurrent.TimeUnit;
++
++import org.junit.jupiter.api.Test;
++
++import org.springframework.batch.core.job.JobExecution;
++import org.springframework.batch.core.job.JobInstance;
++import org.springframework.batch.core.job.parameters.JobParameters;
++import org.springframework.batch.core.partition.StepExecutionSplitter;
++import org.springframework.batch.core.step.StepExecution;
++import org.springframework.integration.IntegrationMessageHeaderAccessor;
++import org.springframework.integration.aggregator.AggregatingMessageHandler;
++import org.springframework.integration.aggregator.DefaultAggregatingMessageGroupProcessor;
++import org.springframework.integration.channel.DirectChannel;
++import org.springframework.integration.core.MessagingTemplate;
++import org.springframework.integration.store.SimpleMessageStore;
++import org.springframework.integration.support.MessageBuilder;
++import org.springframework.messaging.Message;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.doAnswer;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++/**
++ * Regression tests for
++ * <a href="https://github.com/spring-projects/spring-batch/issues/4133">issue 4133</a>
++ * and <a href="https://github.com/spring-projects/spring-batch/issues/4945">issue
++ * 4945</a>: two concurrent job executions sharing the same
++ * {@link MessageChannelPartitionHandler} (as happens when the manager step bean is a
++ * singleton, the default unless explicitly job/step scoped) must never receive each
++ * other's aggregated worker replies, regardless of which job's partitions finish first.
++ *
++ * @author Mahmoud Ben Hassine
++ */
++class MessageChannelPartitionHandlerConcurrencyTests {
++
++	@Test
++	void concurrentJobExecutionsSharingTheSameHandlerDoNotCrossReplies() throws Exception {
++		MessageChannelPartitionHandler handler = new MessageChannelPartitionHandler();
++		handler.setStepName("workerStep");
++
++		// Mirrors the wiring built by RemotePartitioningManagerStepBuilder: an aggregator
++		// correlating worker replies by correlation id (job execution id : step name),
++		// with its output going to the handler's (now subscribable) reply channel.
++		DirectChannel replyChannel = new DirectChannel();
++		AggregatingMessageHandler aggregator = new AggregatingMessageHandler(
++				new DefaultAggregatingMessageGroupProcessor(), new SimpleMessageStore());
++		aggregator.setOutputChannel(replyChannel);
++		DirectChannel repliesFromWorkers = new DirectChannel();
++		repliesFromWorkers.subscribe(aggregator);
++
++		CountDownLatch job1RequestsSent = new CountDownLatch(2);
++		CountDownLatch job2RequestsSent = new CountDownLatch(2);
++		MessagingTemplate operations = mock();
++		when(operations.getReceiveTimeout()).thenReturn(-1L);
++		doAnswer(invocation -> {
++			Message<?> request = invocation.getArgument(0);
++			String correlationId = (String) request.getHeaders().get(IntegrationMessageHeaderAccessor.CORRELATION_ID);
++			if (correlationId.startsWith("1:")) {
++				job1RequestsSent.countDown();
++			}
++			else {
++				job2RequestsSent.countDown();
++			}
++			return null;
++		}).when(operations).send(any());
++
++		handler.setMessagingOperations(operations);
++		handler.setReplyChannel(replyChannel);
++		handler.afterPropertiesSet();
++
++		StepExecutionSplitter splitter1 = fixedSplitter(1L, Set.of(2L, 3L));
++		StepExecutionSplitter splitter2 = fixedSplitter(2L, Set.of(4L, 5L));
++		StepExecution manager1 = new StepExecution(10L, "managerStep",
++				new JobExecution(1L, new JobInstance(1L, "job"), new JobParameters()));
++		StepExecution manager2 = new StepExecution(11L, "managerStep",
++				new JobExecution(2L, new JobInstance(2L, "job"), new JobParameters()));
++
++		ExecutorService executor = Executors.newFixedThreadPool(2);
++		try {
++			@SuppressWarnings("unchecked")
++			Future<Set<StepExecution>> job1Result = executor
++				.submit(() -> (Set<StepExecution>) handler.handle(splitter1, manager1));
++			@SuppressWarnings("unchecked")
++			Future<Set<StepExecution>> job2Result = executor
++				.submit(() -> (Set<StepExecution>) handler.handle(splitter2, manager2));
++
++			// Wait until both manager threads have registered their correlation id and
++			// sent their requests, so that replying can never race ahead of registration.
++			assertTrue(job1RequestsSent.await(5, TimeUnit.SECONDS));
++			assertTrue(job2RequestsSent.await(5, TimeUnit.SECONDS));
++
++			// Job 2's partitions finish and reply first, even though job 1 sent its
++			// requests first - this is exactly the ordering that used to cross replies.
++			repliesFromWorkers.send(workerReply(2L, 4L, 0, 2));
++			repliesFromWorkers.send(workerReply(2L, 5L, 1, 2));
++			repliesFromWorkers.send(workerReply(1L, 2L, 0, 2));
++			repliesFromWorkers.send(workerReply(1L, 3L, 1, 2));
++
++			Set<StepExecution> job1StepExecutions = job1Result.get(5, TimeUnit.SECONDS);
++			Set<StepExecution> job2StepExecutions = job2Result.get(5, TimeUnit.SECONDS);
++
++			assertEquals(2, job1StepExecutions.size());
++			for (StepExecution stepExecution : job1StepExecutions) {
++				assertEquals(1L, stepExecution.getJobExecution().getId());
++			}
++			assertEquals(2, job2StepExecutions.size());
++			for (StepExecution stepExecution : job2StepExecutions) {
++				assertEquals(2L, stepExecution.getJobExecution().getId());
++			}
++		}
++		finally {
++			executor.shutdownNow();
++		}
++	}
++
++	private Message<StepExecution> workerReply(long jobExecutionId, long stepExecutionId, int sequenceNumber,
++			int sequenceSize) {
++		JobExecution jobExecution = new JobExecution(jobExecutionId, new JobInstance(jobExecutionId, "job"),
++				new JobParameters());
++		StepExecution stepExecution = new StepExecution(stepExecutionId, "workerStep:partition" + stepExecutionId,
++				jobExecution);
++		return MessageBuilder.withPayload(stepExecution)
++			.setCorrelationId(jobExecutionId + ":workerStep")
++			.setSequenceNumber(sequenceNumber)
++			.setSequenceSize(sequenceSize)
++			.build();
++	}
++
++	private StepExecutionSplitter fixedSplitter(long jobExecutionId, Set<Long> partitionStepExecutionIds)
++			throws Exception {
++		StepExecutionSplitter splitter = mock();
++		JobExecution jobExecution = new JobExecution(jobExecutionId, new JobInstance(jobExecutionId, "job"),
++				new JobParameters());
++		Set<StepExecution> split = new HashSet<>();
++		for (Long id : partitionStepExecutionIds) {
++			split.add(new StepExecution(id, "workerStep:partition" + id, jobExecution));
++		}
++		when(splitter.split(org.mockito.ArgumentMatchers.any(StepExecution.class), org.mockito.ArgumentMatchers.eq(1)))
++			.thenReturn(split);
++		return splitter;
++	}
++
++}
+diff --git a/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandlerTests.java b/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandlerTests.java
+index 72e9db154e..4754933173 100644
+--- a/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandlerTests.java
++++ b/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/MessageChannelPartitionHandlerTests.java
+@@ -31,10 +31,14 @@
+ import org.springframework.batch.core.repository.JobRepository;
+ import org.springframework.batch.core.step.StepExecution;
+ import org.springframework.batch.core.partition.StepExecutionSplitter;
++import org.springframework.integration.IntegrationMessageHeaderAccessor;
+ import org.springframework.integration.MessageTimeoutException;
++import org.springframework.integration.channel.DirectChannel;
+ import org.springframework.integration.core.MessagingTemplate;
++import org.springframework.integration.support.MessageBuilder;
+ import org.springframework.messaging.Message;
+-import org.springframework.messaging.PollableChannel;
++import org.springframework.messaging.MessageChannel;
++import org.springframework.messaging.SubscribableChannel;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertNotNull;
+@@ -42,6 +46,7 @@
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.mockito.ArgumentMatchers.any;
+ import static org.mockito.ArgumentMatchers.eq;
++import static org.mockito.Mockito.doAnswer;
+ import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
+@@ -72,7 +77,6 @@ void testNoPartitions() throws Exception {
+ 		assertTrue(executions.isEmpty());
+ 	}
+ 
+-	@SuppressWarnings({ "unchecked", "rawtypes" })
+ 	@Test
+ 	void testHandleNoReply() throws Exception {
+ 		// execute with no default set
+@@ -81,7 +85,6 @@ void testHandleNoReply() throws Exception {
+ 		StepExecution managerStepExecution = mock();
+ 		StepExecutionSplitter stepExecutionSplitter = mock();
+ 		MessagingTemplate operations = mock();
+-		Message message = mock();
+ 		// when
+ 		HashSet<StepExecution> stepExecutions = new HashSet<>();
+ 		JobInstance jobInstance = new JobInstance(1L, "job");
+@@ -89,11 +92,13 @@ void testHandleNoReply() throws Exception {
+ 		StepExecution stepExecution = new StepExecution(1L, "step1", jobExecution);
+ 		stepExecutions.add(stepExecution);
+ 		when(stepExecutionSplitter.split(any(StepExecution.class), eq(1))).thenReturn(stepExecutions);
+-		when(message.getPayload()).thenReturn(Collections.emptySet());
+-		when(operations.receive((PollableChannel) any())).thenReturn(message);
+ 		when(managerStepExecution.getJobExecution()).thenReturn(jobExecution);
++		doAnswer(invocation -> replyWith(invocation.getArgument(0), Collections.emptySet())).when(operations)
++			.send(any());
+ 		// set
+ 		messageChannelPartitionHandler.setMessagingOperations(operations);
++		messageChannelPartitionHandler.setStepName("step1");
++		messageChannelPartitionHandler.afterPropertiesSet();
+ 
+ 		// execute
+ 		Collection<StepExecution> executions = messageChannelPartitionHandler.handle(stepExecutionSplitter,
+@@ -103,7 +108,6 @@ void testHandleNoReply() throws Exception {
+ 		assertTrue(executions.isEmpty());
+ 	}
+ 
+-	@SuppressWarnings({ "unchecked", "rawtypes" })
+ 	@Test
+ 	void testHandleWithReplyChannel() throws Exception {
+ 		// execute with no default set
+@@ -112,8 +116,7 @@ void testHandleWithReplyChannel() throws Exception {
+ 		StepExecution managerStepExecution = mock();
+ 		StepExecutionSplitter stepExecutionSplitter = mock();
+ 		MessagingTemplate operations = mock();
+-		Message message = mock();
+-		PollableChannel replyChannel = mock();
++		SubscribableChannel replyChannel = new DirectChannel();
+ 		// when
+ 		HashSet<StepExecution> stepExecutions = new HashSet<>();
+ 		JobInstance jobInstance = new JobInstance(1L, "job");
+@@ -121,12 +124,14 @@ void testHandleWithReplyChannel() throws Exception {
+ 		StepExecution stepExecution = new StepExecution(1L, "step1", jobExecution);
+ 		stepExecutions.add(stepExecution);
+ 		when(stepExecutionSplitter.split(any(StepExecution.class), eq(1))).thenReturn(stepExecutions);
+-		when(message.getPayload()).thenReturn(Collections.emptySet());
+-		when(operations.receive(replyChannel)).thenReturn(message);
+ 		when(managerStepExecution.getJobExecution()).thenReturn(jobExecution);
++		doAnswer(invocation -> replyWith(invocation.getArgument(0), Collections.emptySet())).when(operations)
++			.send(any());
+ 		// set
+ 		messageChannelPartitionHandler.setMessagingOperations(operations);
+ 		messageChannelPartitionHandler.setReplyChannel(replyChannel);
++		messageChannelPartitionHandler.setStepName("step1");
++		messageChannelPartitionHandler.afterPropertiesSet();
+ 
+ 		// execute
+ 		Collection<StepExecution> executions = messageChannelPartitionHandler.handle(stepExecutionSplitter,
+@@ -153,14 +158,27 @@ void messageReceiveTimeout() throws Exception {
+ 		stepExecutions.add(stepExecution);
+ 		when(managerStepExecution.getJobExecution()).thenReturn(jobExecution);
+ 		when(stepExecutionSplitter.split(any(StepExecution.class), eq(1))).thenReturn(stepExecutions);
+-		// set
++		// set: no reply is ever sent back, so the handler must time out
+ 		messageChannelPartitionHandler.setMessagingOperations(operations);
++		messageChannelPartitionHandler.setStepName("step1");
++		messageChannelPartitionHandler.afterPropertiesSet();
+ 
+ 		// execute
+ 		assertThrows(MessageTimeoutException.class,
+ 				() -> messageChannelPartitionHandler.handle(stepExecutionSplitter, managerStepExecution));
+ 	}
+ 
++	/**
++	 * Simulates a worker reply by sending a message with the same correlation id as the
++	 * given request onto the request's reply channel.
++	 */
++	private static Object replyWith(Message<?> request, Object payload) {
++		String correlationId = (String) request.getHeaders().get(IntegrationMessageHeaderAccessor.CORRELATION_ID);
++		MessageChannel replyChannel = (MessageChannel) request.getHeaders().getReplyChannel();
++		replyChannel.send(MessageBuilder.withPayload(payload).setCorrelationId(correlationId).build());
++		return null;
++	}
++
+ 	@Test
+ 	void testHandleWithJobRepositoryPolling() throws Exception {
+ 		// execute with no default set
+diff --git a/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/RemotePartitioningManagerStepBuilderTests.java b/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/RemotePartitioningManagerStepBuilderTests.java
+index 3d7e682fb1..f54dba7bed 100644
+--- a/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/RemotePartitioningManagerStepBuilderTests.java
++++ b/spring-batch-integration/src/test/java/org/springframework/batch/integration/partition/RemotePartitioningManagerStepBuilderTests.java
+@@ -31,7 +31,6 @@
+ import org.springframework.context.annotation.Bean;
+ import org.springframework.context.annotation.Configuration;
+ import org.springframework.integration.channel.DirectChannel;
+-import org.springframework.integration.channel.QueueChannel;
+ import org.springframework.integration.core.MessagingTemplate;
+ import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+ import org.springframework.jdbc.support.JdbcTransactionManager;
+@@ -222,7 +221,7 @@ void testManagerStepCreationWhenAggregatingReplies() {
+ 
+ 		Object replyChannel = getField(messageChannelPartitionHandler, "replyChannel");
+ 		assertNotNull(replyChannel);
+-		assertTrue(replyChannel instanceof QueueChannel);
++		assertTrue(replyChannel instanceof DirectChannel);
+ 
+ 		Object messagingGateway = getField(messageChannelPartitionHandler, "messagingGateway");
+ 		assertNotNull(messagingGateway);
+

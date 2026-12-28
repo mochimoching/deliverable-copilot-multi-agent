@@ -1,0 +1,605 @@
+Issue #1372: Remote-chunking implementation does not support parallel executions of the same job
+Reference: Commit cc7c3464ecd0 (2026-09-11T12:48:11Z)
+URL: https://github.com/spring-projects/spring-batch/commit/cc7c3464ecd0663e82dea5439165413be0a15aa3
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc b/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
+index 07c7d553e8..adc136d256 100644
+--- a/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
+@@ -145,8 +145,8 @@ public IntegrationFlow outboundFlow(ActiveMQConnectionFactory connectionFactory)
+  * Configure inbound flow (replies coming from workers)
+  */
+ @Bean
+-public QueueChannel replies() {
+-    return new QueueChannel();
++public DirectChannel replies() {
++    return new DirectChannel();
+ }
+ 
+ @Bean
+@@ -201,9 +201,7 @@ The following XML configuration provides a basic manager setup:
+   <property name="replyChannel" ref="replies"/>
+ </bean>
+ 
+-<int:channel id="replies">
+-  <int:queue/>
+-</int:channel>
++<int:channel id="replies"/>
+ 
+ <int-jms:message-driven-channel-adapter id="jmsReplies"
+     destination-name="replies"
+diff --git a/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java b/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
+index dfbacfd746..04ff161409 100644
+--- a/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
++++ b/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
+@@ -20,7 +20,11 @@
+ import java.util.Collection;
+ import java.util.List;
+ import java.util.Queue;
++import java.util.concurrent.BlockingQueue;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ConcurrentMap;
+ import java.util.concurrent.LinkedBlockingQueue;
++import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import org.apache.commons.logging.Log;
+@@ -39,9 +43,8 @@
+ import org.springframework.batch.infrastructure.item.ItemWriter;
+ import org.springframework.integration.core.MessagingTemplate;
+ import org.springframework.messaging.Message;
+-import org.springframework.messaging.PollableChannel;
++import org.springframework.messaging.SubscribableChannel;
+ import org.springframework.messaging.support.GenericMessage;
+-import org.springframework.util.Assert;
+ 
+ @NullUnmarked
+ public class ChunkMessageChannelItemWriter<T>
+@@ -65,7 +68,13 @@ public class ChunkMessageChannelItemWriter<T>
+ 
+ 	protected int maxWaitTimeouts = DEFAULT_MAX_WAIT_TIMEOUTS;
+ 
+-	protected PollableChannel replyChannel;
++	protected SubscribableChannel replyChannel;
++
++	/**
++	 * Routes replies arriving on {@link #replyChannel} to whichever job instance they
++	 * belong to.
++	 */
++	private ReplyRouter replyRouter;
+ 
+ 	/**
+ 	 * The maximum number of times to wait at the end of a step for a non-null result from
+@@ -91,8 +100,18 @@ public void setMessagingOperations(MessagingTemplate messagingGateway) {
+ 		this.messagingGateway = messagingGateway;
+ 	}
+ 
+-	public void setReplyChannel(PollableChannel replyChannel) {
++	/**
++	 * The channel on which replies from workers are expected. Must be a
++	 * {@link SubscribableChannel} so that this component can demultiplex replies by job
++	 * instance id instead of blindly dequeuing from a shared, FIFO
++	 * {@link org.springframework.messaging.PollableChannel}, which can hand a reply
++	 * belonging to one job instance to a concurrently running job instance sharing this
++	 * writer.
++	 * @param replyChannel the reply channel to set
++	 */
++	public void setReplyChannel(SubscribableChannel replyChannel) {
+ 		this.replyChannel = replyChannel;
++		this.replyRouter = ReplyRouter.forChannel(replyChannel);
+ 	}
+ 
+ 	@Override
+@@ -119,6 +138,10 @@ public void write(Chunk<? extends T> items) throws Exception {
+ 	@Override
+ 	public void beforeStep(StepExecution stepExecution) {
+ 		localState.setStepExecution(stepExecution);
++		// Ensure a queue exists even if no reply has arrived yet; a queue may already
++		// exist and hold replies to a backlog of requests sent before this step
++		// (re)started.
++		this.replyRouter.queueFor(localState.getJobInstanceId());
+ 	}
+ 
+ 	@Override
+@@ -159,6 +182,7 @@ public ExitStatus afterStep(StepExecution stepExecution) {
+ 
+ 	@Override
+ 	public void close() throws ItemStreamException {
++		this.replyRouter.forget(localState.getJobInstanceId());
+ 		localState.reset();
+ 	}
+ 
+@@ -223,22 +247,23 @@ protected boolean waitForResults() throws AsynchronousFailureException {
+ 	 * gateway), otherwise do nothing.
+ 	 * @throws AsynchronousFailureException If there is a response and it contains a
+ 	 * failed chunk response.
+-	 * @throws IllegalStateException if the result contains the wrong job instance id
+-	 * (maybe we are sharing a channel and we shouldn't be)
+ 	 */
+-	@SuppressWarnings("unchecked")
+ 	protected void getNextResult() throws AsynchronousFailureException {
+-		Message<ChunkResponse> message = (Message<ChunkResponse>) messagingGateway.receive(replyChannel);
++		BlockingQueue<Message<ChunkResponse>> queue = this.replyRouter.queueFor(localState.getJobInstanceId());
++		long receiveTimeout = messagingGateway.getReceiveTimeout();
++		Message<ChunkResponse> message;
++		try {
++			message = receiveTimeout >= 0 ? queue.poll(receiveTimeout, TimeUnit.MILLISECONDS) : queue.take();
++		}
++		catch (InterruptedException e) {
++			Thread.currentThread().interrupt();
++			throw new IllegalStateException("Interrupted while waiting for a chunk response", e);
++		}
+ 		if (message != null) {
+ 			ChunkResponse payload = message.getPayload();
+ 			if (logger.isDebugEnabled()) {
+ 				logger.debug("Found result: " + payload);
+ 			}
+-			Long jobInstanceId = payload.getJobInstanceId();
+-			Assert.state(jobInstanceId != null, "Message did not contain job instance id.");
+-			Assert.state(jobInstanceId.equals(localState.getJobInstanceId()),
+-					"Message contained wrong job instance id [" + jobInstanceId + "] should have been ["
+-							+ localState.getJobInstanceId() + "].");
+ 			if (payload.isRedelivered()) {
+ 				logger.warn(
+ 						"Redelivered result detected, which may indicate stale state. In the best case, we just picked up a timed out message "
+@@ -349,4 +374,52 @@ public void reset() {
+ 
+ 	}
+ 
++	/**
++	 * Routes chunk responses arriving on a reply channel to whichever job instance they
++	 * belong to. Exactly one router - and therefore exactly one subscriber - is created
++	 * per distinct reply channel, no matter how many
++	 * {@link ChunkMessageChannelItemWriter} instances use that channel over time (for
++	 * example, step-scoped writers created for successive executions): a
++	 * {@link SubscribableChannel} such as
++	 * {@link org.springframework.integration.channel.DirectChannel} dispatches each
++	 * message to a single subscriber rather than broadcasting, so multiple subscribers
++	 * sharing one channel would not just leak, they would also steal each other's
++	 * messages.
++	 */
++	private static final class ReplyRouter {
++
++		private static final ConcurrentMap<SubscribableChannel, ReplyRouter> ROUTERS_BY_CHANNEL = new ConcurrentHashMap<>();
++
++		private final ConcurrentMap<Long, BlockingQueue<Message<ChunkResponse>>> pendingReplies = new ConcurrentHashMap<>();
++
++		private ReplyRouter(SubscribableChannel channel) {
++			channel.subscribe(this::onReply);
++		}
++
++		static ReplyRouter forChannel(SubscribableChannel channel) {
++			return ROUTERS_BY_CHANNEL.computeIfAbsent(channel, ReplyRouter::new);
++		}
++
++		BlockingQueue<Message<ChunkResponse>> queueFor(Long jobInstanceId) {
++			return this.pendingReplies.computeIfAbsent(jobInstanceId, id -> new LinkedBlockingQueue<>());
++		}
++
++		void forget(Long jobInstanceId) {
++			this.pendingReplies.remove(jobInstanceId);
++		}
++
++		@SuppressWarnings("unchecked")
++		private void onReply(Message<?> message) {
++			ChunkResponse payload = (ChunkResponse) message.getPayload();
++			Long jobInstanceId = payload.getJobInstanceId();
++			if (jobInstanceId != null) {
++				queueFor(jobInstanceId).offer((Message<ChunkResponse>) message);
++			}
++			else if (logger.isWarnEnabled()) {
++				logger.warn("Received a chunk response with no job instance id: " + message);
++			}
++		}
++
++	}
++
+ }
+diff --git a/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/RemoteChunkingManagerStepBuilder.java b/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/RemoteChunkingManagerStepBuilder.java
+index 758dcef48c..28941b54a8 100644
+--- a/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/RemoteChunkingManagerStepBuilder.java
++++ b/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/RemoteChunkingManagerStepBuilder.java
+@@ -37,7 +37,7 @@
+ import org.springframework.batch.infrastructure.repeat.exception.ExceptionHandler;
+ import org.springframework.integration.core.MessagingTemplate;
+ import org.springframework.messaging.MessageChannel;
+-import org.springframework.messaging.PollableChannel;
++import org.springframework.messaging.SubscribableChannel;
+ import org.springframework.retry.RetryPolicy;
+ import org.springframework.retry.backoff.BackOffPolicy;
+ import org.springframework.retry.policy.RetryContextCache;
+@@ -73,7 +73,7 @@ public class RemoteChunkingManagerStepBuilder<I, O> extends FaultTolerantStepBui
+ 
+ 	private MessagingTemplate messagingTemplate;
+ 
+-	private PollableChannel inputChannel;
++	private SubscribableChannel inputChannel;
+ 
+ 	private MessageChannel outputChannel;
+ 
+@@ -104,7 +104,7 @@ public RemoteChunkingManagerStepBuilder(String stepName, JobRepository jobReposi
+ 	 *
+ 	 * @see ChunkMessageChannelItemWriter#setReplyChannel
+ 	 */
+-	public RemoteChunkingManagerStepBuilder<I, O> inputChannel(PollableChannel inputChannel) {
++	public RemoteChunkingManagerStepBuilder<I, O> inputChannel(SubscribableChannel inputChannel) {
+ 		Assert.notNull(inputChannel, "inputChannel must not be null");
+ 		this.inputChannel = inputChannel;
+ 		return this;
+diff --git a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriterConcurrencyTests.java b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriterConcurrencyTests.java
+new file mode 100644
+index 0000000000..a6b8f18147
+--- /dev/null
++++ b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriterConcurrencyTests.java
+@@ -0,0 +1,121 @@
++/*
++ * Copyright 2026-present the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.springframework.batch.integration.chunk;
++
++import java.util.Collection;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
++import java.util.concurrent.TimeUnit;
++
++import org.junit.jupiter.api.Test;
++
++import org.springframework.batch.core.job.JobExecution;
++import org.springframework.batch.core.job.JobInstance;
++import org.springframework.batch.core.job.parameters.JobParameters;
++import org.springframework.batch.core.step.StepContribution;
++import org.springframework.batch.core.step.StepExecution;
++import org.springframework.batch.infrastructure.item.Chunk;
++import org.springframework.integration.channel.DirectChannel;
++import org.springframework.integration.core.MessagingTemplate;
++import org.springframework.integration.support.MessageBuilder;
++import org.springframework.messaging.Message;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++/**
++ * Regression tests for
++ * <a href="https://github.com/spring-projects/spring-batch/issues/1372">issue 1372</a>:
++ * two writer instances sharing the same reply channel (as recommended for concurrent job
++ * instances, since {@link ChunkMessageChannelItemWriter} should be step-scoped) must
++ * never receive each other's chunk responses.
++ *
++ * @author Mahmoud Ben Hassine
++ */
++class ChunkMessageChannelItemWriterConcurrencyTests {
++
++	@Test
++	void writersSharingTheSameReplyChannelDoNotCrossChunkResponses() throws Exception {
++		DirectChannel replyChannel = new DirectChannel();
++
++		ChunkMessageChannelItemWriter<String> writer1 = newWriter(replyChannel);
++		ChunkMessageChannelItemWriter<String> writer2 = newWriter(replyChannel);
++
++		StepExecution stepExecution1 = new StepExecution(1L, "step",
++				new JobExecution(1L, new JobInstance(1L, "job"), new JobParameters()));
++		StepExecution stepExecution2 = new StepExecution(2L, "step",
++				new JobExecution(2L, new JobInstance(2L, "job"), new JobParameters()));
++
++		writer1.beforeStep(stepExecution1);
++		writer2.beforeStep(stepExecution2);
++
++		writer1.write(Chunk.of("a"));
++		writer2.write(Chunk.of("b"));
++
++		ExecutorService executor = Executors.newFixedThreadPool(2);
++		try {
++			Future<?> writer1Wait = executor.submit(() -> {
++				writer1.getNextResult();
++				return null;
++			});
++
++			Thread.sleep(200);
++
++			// job 2's reply arrives first, even though writer 1 started waiting first.
++			replyChannel.send(chunkResponse(2L, 0));
++
++			Future<?> writer2Wait = executor.submit(() -> {
++				writer2.getNextResult();
++				return null;
++			});
++
++			Thread.sleep(300);
++			// job 1's reply finally arrives.
++			replyChannel.send(chunkResponse(1L, 0));
++
++			writer1Wait.get(5, TimeUnit.SECONDS);
++			writer2Wait.get(5, TimeUnit.SECONDS);
++		}
++		finally {
++			executor.shutdownNow();
++		}
++
++		Collection<StepContribution> writer1Contributions = writer1.getStepContributions();
++		Collection<StepContribution> writer2Contributions = writer2.getStepContributions();
++
++		assertEquals(1, writer1Contributions.size());
++		assertEquals(1, writer2Contributions.size());
++	}
++
++	private ChunkMessageChannelItemWriter<String> newWriter(DirectChannel replyChannel) {
++		ChunkMessageChannelItemWriter<String> writer = new ChunkMessageChannelItemWriter<>();
++		MessagingTemplate messagingTemplate = mock();
++		when(messagingTemplate.getReceiveTimeout()).thenReturn(-1L);
++		writer.setMessagingOperations(messagingTemplate);
++		writer.setReplyChannel(replyChannel);
++		return writer;
++	}
++
++	private Message<ChunkResponse> chunkResponse(long jobInstanceId, int sequence) {
++		StepExecution stepExecution = new StepExecution(jobInstanceId, "step",
++				new JobExecution(jobInstanceId, new JobInstance(jobInstanceId, "job"), new JobParameters()));
++		ChunkResponse response = new ChunkResponse(sequence, jobInstanceId, stepExecution.createStepContribution());
++		return MessageBuilder.withPayload(response).build();
++	}
++
++}
+diff --git a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
+index 11dc809d6d..519747f064 100644
+--- a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
++++ b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
+@@ -17,7 +17,6 @@
+ 
+ import java.util.Arrays;
+ 
+-import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ 
+@@ -46,9 +45,8 @@
+ import org.springframework.jdbc.support.JdbcTransactionManager;
+ import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
+ import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+-import org.springframework.messaging.Message;
+ import org.springframework.messaging.MessageChannel;
+-import org.springframework.messaging.PollableChannel;
++import org.springframework.messaging.SubscribableChannel;
+ import org.springframework.messaging.support.GenericMessage;
+ import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
+ import org.springframework.util.StringUtils;
+@@ -67,7 +65,7 @@ class ChunkMessageItemWriterIntegrationTests {
+ 
+ 	@Autowired
+ 	@Qualifier("replies")
+-	private PollableChannel replies;
++	private SubscribableChannel replies;
+ 
+ 	private final SimpleStepFactoryBean<Object, Object> factory = new SimpleStepFactoryBean<>();
+ 
+@@ -101,19 +99,6 @@ void setUp() throws Exception {
+ 		gateway.setReceiveTimeout(100);
+ 
+ 		TestItemWriter.count = 0;
+-
+-		// Drain queues
+-		Message<?> message = replies.receive(10);
+-		while (message != null) {
+-			message = replies.receive(10);
+-		}
+-
+-	}
+-
+-	@AfterEach
+-	void tearDown() {
+-		while (replies.receive(10L) != null) {
+-		}
+ 	}
+ 
+ 	@Test
+@@ -174,7 +159,7 @@ void testSimulatedRestart() throws Exception {
+ 	}
+ 
+ 	@Test
+-	void testSimulatedRestartWithBadMessagesFromAnotherJob() throws Exception {
++	void testSimulatedRestartWithMessagesFromAnotherJobAreIgnored() throws Exception {
+ 
+ 		factory.setItemReader(
+ 				new ListItemReader<>(Arrays.asList(StringUtils.commaDelimitedListToStringArray("1,2,3,4,5,6"))));
+@@ -190,13 +175,14 @@ void testSimulatedRestartWithBadMessagesFromAnotherJob() throws Exception {
+ 		// Speed up the eventual failure
+ 		writer.setMaxWaitTimeouts(2);
+ 
+-		// And make the back log real
++		// A reply for some other job instance must be ignored rather than stolen: the
++		// step below is still missing one reply of its own, so it should simply time out.
+ 		requests.send(getSimpleMessage(4321L, "foo"));
+ 		step.execute(stepExecution);
+ 		assertEquals(BatchStatus.FAILED, stepExecution.getStatus());
+ 		assertEquals(ExitStatus.FAILED.getExitCode(), stepExecution.getExitStatus().getExitCode());
+ 		String message = stepExecution.getExitStatus().getExitDescription();
+-		assertTrue(message.contains("wrong job"), "Message does not contain 'wrong job': " + message);
++		assertTrue(message.toLowerCase().contains("timed out"), "Message did not contain 'timed out': " + message);
+ 
+ 		waitForResults(1, 10);
+ 
+diff --git a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/RemoteChunkingManagerStepBuilderTests.java b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/RemoteChunkingManagerStepBuilderTests.java
+index fb60c2a8d1..c25b0a703c 100644
+--- a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/RemoteChunkingManagerStepBuilderTests.java
++++ b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/RemoteChunkingManagerStepBuilderTests.java
+@@ -53,11 +53,10 @@
+ import org.springframework.context.annotation.Bean;
+ import org.springframework.context.annotation.Configuration;
+ import org.springframework.integration.channel.DirectChannel;
+-import org.springframework.integration.channel.QueueChannel;
+ import org.springframework.integration.core.MessagingTemplate;
+ import org.springframework.jdbc.support.JdbcTransactionManager;
+ import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+-import org.springframework.messaging.PollableChannel;
++import org.springframework.messaging.SubscribableChannel;
+ import org.springframework.retry.RetryListener;
+ import org.springframework.retry.backoff.NoBackOffPolicy;
+ import org.springframework.retry.policy.MapRetryContextCache;
+@@ -90,7 +89,7 @@ class RemoteChunkingManagerStepBuilderTests {
+ 	@Autowired
+ 	private PlatformTransactionManager transactionManager;
+ 
+-	private final PollableChannel inputChannel = new QueueChannel();
++	private final SubscribableChannel inputChannel = new DirectChannel();
+ 
+ 	private final DirectChannel outputChannel = new DirectChannel();
+ 
+diff --git a/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests-context.xml b/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests-context.xml
+index acb7b0c785..6b87e374d6 100644
+--- a/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests-context.xml
++++ b/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests-context.xml
+@@ -13,9 +13,7 @@
+                                  https://www.springframework.org/schema/tx/spring-tx.xsd">
+
+ 	<annotation-config/>
+
+ 	<channel id="requests" />
+
+-	<channel id="replies">
+
+-		<queue/>
+
+-	</channel>
+
++	<channel id="replies" />
+
+ 	<beans:bean id="transactionManager" class="org.springframework.batch.infrastructure.support.transaction.ResourcelessTransactionManager" />
+
+ 	<tx:annotation-driven />
+
+ 	<beans:bean id="chunkRequestHandler" class="org.springframework.batch.integration.chunk.ChunkProcessorChunkRequestHandler">
+
+diff --git a/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkFaultTolerantStepIntegrationTests-context.xml b/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkFaultTolerantStepIntegrationTests-context.xml
+index 9f92912be7..5965ae33dd 100644
+--- a/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkFaultTolerantStepIntegrationTests-context.xml
++++ b/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkFaultTolerantStepIntegrationTests-context.xml
+@@ -61,9 +61,7 @@
+ 
+
+ 	<integration:channel id="requests" />
+
+ 	<!-- If we use a direct channel for requests then the replies can come in on a thread-local -->
+
+-	<integration:channel id="replies" scope="thread">
+
+-		<integration:queue />
+
+-	</integration:channel>
+
++	<integration:channel id="replies" scope="thread" />
+
+ 	<integration:service-activator input-channel="requests" output-channel="replies" ref="chunkRequestHandler" />
+
+ 
+
+ 	<bean id="chunkRequestHandler" class="org.springframework.batch.integration.chunk.RemoteChunkHandlerFactoryBean">
+
+diff --git a/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkFaultTolerantStepJmsIntegrationTests-context.xml b/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkFaultTolerantStepJmsIntegrationTests-context.xml
+index d423bb6ddb..1a7e256022 100644
+--- a/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkFaultTolerantStepJmsIntegrationTests-context.xml
++++ b/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkFaultTolerantStepJmsIntegrationTests-context.xml
+@@ -64,36 +64,12 @@
+ 
+ 	<bean id="headerExtractor" class="org.springframework.batch.integration.chunk.JmsRedeliveredExtractor" />
+ 
+-	<bean class="org.springframework.beans.factory.config.CustomScopeConfigurer">
+-		<property name="scopes">
+-			<map>
+-				<entry key="thread">
+-					<bean class="org.springframework.context.support.SimpleThreadScope" />
+-				</entry>
+-			</map>
+-		</property>
+-	</bean>
++	<!-- The reply channel must be a SubscribableChannel: replies are pushed onto it by the
++	     message-driven adapter below as they arrive from the JMS "replies" destination. -->
++	<integration:channel id="replies" />
+ 
+-	<!-- If we use a direct channel for requests then the replies can come in on a thread-local -->
+-	<integration:channel id="replies" scope="thread">
+-		<integration:queue />
+-		<integration:interceptors>
+-			<bean id="pollerInterceptor" class="org.springframework.batch.integration.chunk.MessageSourcePollerInterceptor">
+-				<constructor-arg name="source">
+-					<bean class="org.springframework.integration.jms.inbound.JmsDestinationPollingSource">
+-						<constructor-arg>
+-							<bean class="org.springframework.jms.core.JmsTemplate">
+-								<property name="connectionFactory" ref="jmsConnectionFactory" />
+-								<property name="defaultDestinationName" value="replies" />
+-								<property name="receiveTimeout" value="100" />
+-							</bean>
+-						</constructor-arg>
+-					</bean>
+-				</constructor-arg>
+-				<property name="channel" ref="incoming" />
+-			</bean>
+-		</integration:interceptors>
+-	</integration:channel>
++	<int-jms:message-driven-channel-adapter connection-factory="jmsConnectionFactory"
++		destination-name="replies" channel="incoming" />
+ 
+ 	<jms:listener-container connection-factory="jmsConnectionFactory" transaction-manager="transactionManager"
+ 		acknowledge="transacted">
+diff --git a/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkStepIntegrationTests-context.xml b/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkStepIntegrationTests-context.xml
+index 3a1e20ccb9..a6cb32c0e8 100644
+--- a/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkStepIntegrationTests-context.xml
++++ b/spring-batch-integration/src/test/resources/org/springframework/batch/integration/chunk/RemoteChunkStepIntegrationTests-context.xml
+@@ -48,9 +48,7 @@
+ 
+
+ 	<!-- A pub-sub channel with task executor is a decent approximation to a JMS outbound adapter -->
+
+ 	<integration:publish-subscribe-channel id="requests" task-executor="poolExecutor" />
+
+-	<integration:channel id="replies">
+
+-		<integration:queue />
+
+-	</integration:channel>
+
++	<integration:channel id="replies" />
+
+ 	<integration:service-activator input-channel="requests" output-channel="replies" ref="chunkRequestHandler" />
+
+ 
+
+ 	<bean id="chunkRequestHandler" class="org.springframework.batch.integration.chunk.RemoteChunkHandlerFactoryBean">
+
+diff --git a/spring-batch-samples/src/main/java/org/springframework/batch/samples/chunking/ManagerConfiguration.java b/spring-batch-samples/src/main/java/org/springframework/batch/samples/chunking/ManagerConfiguration.java
+index cf959cb47c..9374d8ff84 100644
+--- a/spring-batch-samples/src/main/java/org/springframework/batch/samples/chunking/ManagerConfiguration.java
++++ b/spring-batch-samples/src/main/java/org/springframework/batch/samples/chunking/ManagerConfiguration.java
+@@ -37,7 +37,6 @@
+ import org.springframework.context.annotation.Import;
+ import org.springframework.context.annotation.PropertySource;
+ import org.springframework.integration.channel.DirectChannel;
+-import org.springframework.integration.channel.QueueChannel;
+ import org.springframework.integration.config.EnableIntegration;
+ import org.springframework.integration.dsl.IntegrationFlow;
+ import org.springframework.integration.jms.DefaultJmsHeaderMapper;
+@@ -91,8 +90,8 @@ public IntegrationFlow outboundFlow(ActiveMQConnectionFactory connectionFactory)
+ 	 * Configure inbound flow (replies coming from workers)
+ 	 */
+ 	@Bean
+-	public QueueChannel replies() {
+-		return new QueueChannel();
++	public DirectChannel replies() {
++		return new DirectChannel();
+ 	}
+ 
+ 	@Bean
+
