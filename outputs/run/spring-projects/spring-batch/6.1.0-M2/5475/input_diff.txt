@@ -1,0 +1,39 @@
+Issue #5475: Reference documentation's tracing example registers a handler that creates no spans and fails the job
+Reference: PR #5476 (2026-08-03T21:23:39Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5476
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/spring-batch-observability/micrometer.adoc b/spring-batch-docs/modules/ROOT/pages/spring-batch-observability/micrometer.adoc
+index 1d9836d2ac..9d48dabba8 100644
+--- a/spring-batch-docs/modules/ROOT/pages/spring-batch-observability/micrometer.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/spring-batch-observability/micrometer.adoc
+@@ -89,8 +89,9 @@ public class MyTimedTasklet implements Tasklet {
+ == Tracing
+ 
+ As of version 5, Spring Batch provides tracing through Micrometer's `Observation` API. By default, tracing is disabled.
+-To enable it, you need to define an `ObservationRegistry` bean configured with an `ObservationHandler` that supports tracing,
+-such as `TracingAwareMeterObservationHandler`:
++To enable it, you need to define an `ObservationRegistry` bean configured with a `TracingObservationHandler`,
++such as `DefaultTracingObservationHandler`. The following example registers it next to the metrics handler
++shown above, so that the same registry collects both metrics and traces:
+ 
+ [source, java]
+ ----
+@@ -99,11 +100,16 @@ public ObservationRegistry observationRegistry(MeterRegistry meterRegistry, Trac
+     DefaultMeterObservationHandler observationHandler = new DefaultMeterObservationHandler(meterRegistry);
+     ObservationRegistry observationRegistry = ObservationRegistry.create();
+     observationRegistry.observationConfig()
++            .observationHandler(new DefaultTracingObservationHandler(tracer))
+             .observationHandler(new TracingAwareMeterObservationHandler<>(observationHandler, tracer));
+     return observationRegistry;
+ }
+ ----
+ 
++NOTE: `TracingAwareMeterObservationHandler` does not create spans. It wraps a `MeterObservationHandler` to make
++tracing data available to it (for exemplars, for example), so it requires a `TracingObservationHandler` to be
++registered as well.
++
+ With that in place, Spring Batch will create a trace for each job execution and a span for each step execution.
+ 
+ If you do not use `EnableBatchProcessing` or `DefaultBatchConfiguration`, you need to register a
+

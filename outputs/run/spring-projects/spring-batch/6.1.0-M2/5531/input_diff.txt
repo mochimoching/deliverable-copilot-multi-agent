@@ -1,0 +1,125 @@
+Issue #5531: @OnSkipInRead/@OnSkipInProcess/@OnSkipInWrite methods are ignored by ChunkOrientedStepBuilder#listener(Object)
+Reference: PR #5532 (2026-09-09T16:10:29Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5532
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/step/builder/ChunkOrientedStepBuilder.java b/spring-batch-core/src/main/java/org/springframework/batch/core/step/builder/ChunkOrientedStepBuilder.java
+index 0738c5352c..3cb9710b5d 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/step/builder/ChunkOrientedStepBuilder.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/step/builder/ChunkOrientedStepBuilder.java
+@@ -37,6 +37,9 @@
+ import org.springframework.batch.core.annotation.OnChunkError;
+ import org.springframework.batch.core.annotation.OnProcessError;
+ import org.springframework.batch.core.annotation.OnReadError;
++import org.springframework.batch.core.annotation.OnSkipInProcess;
++import org.springframework.batch.core.annotation.OnSkipInRead;
++import org.springframework.batch.core.annotation.OnSkipInWrite;
+ import org.springframework.batch.core.annotation.OnWriteError;
+ import org.springframework.batch.core.listener.ChunkListener;
+ import org.springframework.batch.core.listener.ItemProcessListener;
+@@ -254,6 +257,9 @@ public ChunkOrientedStepBuilder<I, O> listener(Object listener) {
+ 		listenerMethods.addAll(ReflectionUtils.findMethod(listener.getClass(), BeforeWrite.class));
+ 		listenerMethods.addAll(ReflectionUtils.findMethod(listener.getClass(), AfterWrite.class));
+ 		listenerMethods.addAll(ReflectionUtils.findMethod(listener.getClass(), OnWriteError.class));
++		listenerMethods.addAll(ReflectionUtils.findMethod(listener.getClass(), OnSkipInRead.class));
++		listenerMethods.addAll(ReflectionUtils.findMethod(listener.getClass(), OnSkipInProcess.class));
++		listenerMethods.addAll(ReflectionUtils.findMethod(listener.getClass(), OnSkipInWrite.class));
+ 
+ 		if (!listenerMethods.isEmpty()) {
+ 			StepListenerFactoryBean factory = new StepListenerFactoryBean();
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
+index 20ce43cfbe..34eac0fddf 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/ChunkOrientedStepTests.java
+@@ -15,6 +15,7 @@
+  */
+ package org.springframework.batch.core.step.item;
+ 
++import java.util.Iterator;
+ import java.util.List;
+ import java.util.concurrent.atomic.AtomicInteger;
+ 
+@@ -24,6 +25,9 @@
+ import org.springframework.batch.core.ExitStatus;
+ import org.springframework.batch.core.annotation.AfterStep;
+ import org.springframework.batch.core.annotation.BeforeStep;
++import org.springframework.batch.core.annotation.OnSkipInProcess;
++import org.springframework.batch.core.annotation.OnSkipInRead;
++import org.springframework.batch.core.annotation.OnSkipInWrite;
+ import org.springframework.batch.core.job.JobExecution;
+ import org.springframework.batch.core.job.JobInstance;
+ import org.springframework.batch.core.job.parameters.JobParameters;
+@@ -106,6 +110,72 @@ public void afterStep(StepExecution stepExecution) {
+ 		assertEquals(1, afterStepCount.get());
+ 	}
+ 
++	@Test
++	void testSkipAnnotationBasedListenerRegisteredWithChunkOrientedStepBuilder() throws Exception {
++		AtomicInteger skipInReadCount = new AtomicInteger();
++		AtomicInteger skipInProcessCount = new AtomicInteger();
++		AtomicInteger skipInWriteCount = new AtomicInteger();
++		Object listener = new Object() {
++
++			@OnSkipInRead
++			public void onSkipInRead(Throwable throwable) {
++				skipInReadCount.incrementAndGet();
++			}
++
++			@OnSkipInProcess
++			public void onSkipInProcess(String item, Throwable throwable) {
++				skipInProcessCount.incrementAndGet();
++			}
++
++			@OnSkipInWrite
++			public void onSkipInWrite(String item, Throwable throwable) {
++				skipInWriteCount.incrementAndGet();
++			}
++
++		};
++		Iterator<String> items = List.of("failOnRead", "failOnProcess", "failOnWrite").iterator();
++		ItemReader<String> reader = () -> {
++			if (!items.hasNext()) {
++				return null;
++			}
++			String item = items.next();
++			if (item.equals("failOnRead")) {
++				throw new IllegalStateException("read failure");
++			}
++			return item;
++		};
++		ItemProcessor<String, String> processor = item -> {
++			if (item.equals("failOnProcess")) {
++				throw new IllegalStateException("process failure");
++			}
++			return item;
++		};
++		ItemWriter<String> writer = chunk -> {
++			if (chunk.getItems().contains("failOnWrite")) {
++				throw new IllegalStateException("write failure");
++			}
++		};
++		ChunkOrientedStep<String, String> step = new StepBuilder("step", new ResourcelessJobRepository())
++			.<String, String>chunk(1)
++			.reader(reader)
++			.processor(processor)
++			.writer(writer)
++			.faultTolerant()
++			.skip(IllegalStateException.class)
++			.listener(listener)
++			.build();
++		JobExecution jobExecution = new JobExecution(1L, new JobInstance(1L, "job"), new JobParameters());
++		StepExecution stepExecution = new StepExecution(1L, "step", jobExecution);
++
++		step.execute(stepExecution);
++
++		assertEquals(ExitStatus.COMPLETED.getExitCode(), stepExecution.getExitStatus().getExitCode());
++		assertEquals(3, stepExecution.getSkipCount());
++		assertEquals(1, skipInReadCount.get());
++		assertEquals(1, skipInProcessCount.get());
++		assertEquals(1, skipInWriteCount.get());
++	}
++
+ 	@Test
+ 	void testFaultTolerantChunkOrientedStepSetupWithDefaultSkipLimit() {
+ 		Assertions.assertDoesNotThrow(() -> new StepBuilder(mock()).chunk(5)
+

@@ -1,0 +1,355 @@
+Issue #5510: Clarify retryable reads compatibility with forward-only semantics
+Reference: PR #5628 (2026-10-28T08:54:55Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5628
+
+--- Diff ---
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/AbstractPagingItemReader.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/AbstractPagingItemReader.java
+index 3ec59a7876..7937251e82 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/AbstractPagingItemReader.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/AbstractPagingItemReader.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -46,6 +46,7 @@
+  * @author Mahmoud Ben Hassine
+  * @author Stefano Cordio
+  * @author Jimmy Praet
++ * @author WooSeung Kim
+  * @since 2.0
+  */
+ public abstract class AbstractPagingItemReader<T> extends AbstractItemCountingItemStreamItemReader<T>
+@@ -114,7 +115,14 @@ public void afterPropertiesSet() throws Exception {
+ 					logger.debug("Reading page " + getPage());
+ 				}
+ 
+-				doReadPage();
++				try {
++					doReadPage();
++				}
++				catch (RuntimeException e) {
++					// the page was not read, so read it again on the next call
++					this.results = null;
++					throw e;
++				}
+ 				page++;
+ 				if (current >= pageSize) {
+ 					current = 0;
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JdbcPagingItemReader.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JdbcPagingItemReader.java
+index 3d0babf054..681fbc2043 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JdbcPagingItemReader.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JdbcPagingItemReader.java
+@@ -76,6 +76,7 @@
+  * @author Stefano Cordio
+  * @author Jimmy Praet
+  * @author Duyeor Kim
++ * @author WooSeung Kim
+  * @since 2.0
+  */
+ public class JdbcPagingItemReader<T> extends AbstractPagingItemReader<T> implements InitializingBean {
+@@ -242,6 +243,10 @@ else if (startAfterValues != null) {
+ 			query = Collections.emptyList();
+ 		}
+ 
++		// only move past the page once it has been read
++		if (rowCallback.sortKeyValues != null) {
++			this.startAfterValues = rowCallback.sortKeyValues;
++		}
+ 		results.addAll(query);
+ 	}
+ 
+@@ -324,10 +329,12 @@ private class PagingRowMapper implements RowMapper<T> {
+ 
+ 		private final Map<String, Integer> sortKeyColumns = new LinkedHashMap<>();
+ 
++		private @Nullable Map<String, Object> sortKeyValues;
++
+ 		@SuppressWarnings("DataFlowIssue")
+ 		@Override
+ 		public @Nullable T mapRow(ResultSet rs, int rowNum) throws SQLException {
+-			startAfterValues = new LinkedHashMap<>();
++			this.sortKeyValues = new LinkedHashMap<>();
+ 			for (Map.Entry<String, Order> sortKey : queryProvider.getSortKeys().entrySet()) {
+ 				String key = sortKey.getKey();
+ 				Integer column = sortKeyColumns.get(key);
+@@ -335,7 +342,7 @@ private class PagingRowMapper implements RowMapper<T> {
+ 					column = findSortKeyColumn(rs, key);
+ 					sortKeyColumns.put(key, column);
+ 				}
+-				startAfterValues.put(key, rs.getObject(column));
++				this.sortKeyValues.put(key, rs.getObject(column));
+ 			}
+ 
+ 			return rowMapper.mapRow(rs, rowNum);
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
+index e6a8b3701d..bdc46b7789 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
+@@ -83,6 +83,7 @@
+  * @author Mahmoud Ben Hassine
+  * @author Jinwoo Bae
+  * @author Jimmy Praet
++ * @author WooSeung Kim
+  * @since 2.0
+  */
+ public class JpaPagingItemReader<T> extends AbstractPagingItemReader<T> {
+@@ -197,9 +198,23 @@ protected void doOpen() throws Exception {
+ 
+ 	}
+ 
+-	@SuppressWarnings({ "unchecked", "DataFlowIssue" })
++	@SuppressWarnings("DataFlowIssue")
+ 	@Override
+ 	protected void doReadPage() {
++		try {
++			readPage();
++		}
++		catch (RuntimeException e) {
++			// do not leave the transaction of the failed page open
++			if (this.transacted && this.entityManager.getTransaction().isActive()) {
++				this.entityManager.getTransaction().rollback();
++			}
++			throw e;
++		}
++	}
++
++	@SuppressWarnings({ "unchecked", "DataFlowIssue" })
++	private void readPage() {
+ 
+ 		EntityTransaction tx = null;
+ 
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JdbcPagingItemReaderReadFailureTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JdbcPagingItemReaderReadFailureTests.java
+new file mode 100644
+index 0000000000..19519b01a9
+--- /dev/null
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JdbcPagingItemReaderReadFailureTests.java
+@@ -0,0 +1,113 @@
++/*
++ * Copyright 2026-present the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.springframework.batch.infrastructure.item.database;
++
++import java.sql.Connection;
++import java.sql.SQLException;
++import java.sql.SQLTransientConnectionException;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++import javax.sql.DataSource;
++
++import org.junit.jupiter.api.Test;
++
++import org.springframework.batch.infrastructure.item.ExecutionContext;
++import org.springframework.batch.infrastructure.item.database.builder.JdbcPagingItemReaderBuilder;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.dao.DataAccessException;
++import org.springframework.jdbc.core.RowMapper;
++import org.springframework.jdbc.datasource.DelegatingDataSource;
++import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++/**
++ * Tests for {@link JdbcPagingItemReader} reading again after a failed page query, as a
++ * retry of {@link JdbcPagingItemReader#read()} does.
++ *
++ * @author WooSeung Kim
++ */
++@SpringJUnitConfig(locations = "classpath:data-source-context.xml")
++class JdbcPagingItemReaderReadFailureTests {
++
++	@Autowired
++	private DataSource dataSource;
++
++	@Test
++	void readAfterFailedFirstPageQueryReadsFirstPageAgain() throws Exception {
++		AtomicBoolean fail = new AtomicBoolean(false);
++		DataSource dataSource = new DelegatingDataSource(this.dataSource) {
++			@Override
++			public Connection getConnection() throws SQLException {
++				if (fail.getAndSet(false)) {
++					throw new SQLTransientConnectionException("Connection is not available");
++				}
++				return super.getConnection();
++			}
++		};
++		JdbcPagingItemReader<Integer> reader = createItemReader(dataSource, (rs, rowNum) -> rs.getInt("ID"));
++		fail.set(true);
++
++		assertThrows(DataAccessException.class, reader::read);
++		assertEquals(List.of(1, 2, 3, 4, 5), readAll(reader));
++	}
++
++	@Test
++	void readAfterFailureWhileMappingPageReadsPageAgainFromSamePosition() throws Exception {
++		AtomicBoolean fail = new AtomicBoolean(true);
++		RowMapper<Integer> rowMapper = (rs, rowNum) -> {
++			int id = rs.getInt("ID");
++			if (id == 4 && fail.getAndSet(false)) {
++				throw new SQLTransientConnectionException("Connection reset");
++			}
++			return id;
++		};
++		JdbcPagingItemReader<Integer> reader = createItemReader(this.dataSource, rowMapper);
++
++		assertEquals(1, reader.read());
++		assertEquals(2, reader.read());
++		assertThrows(DataAccessException.class, reader::read);
++		assertEquals(List.of(3, 4, 5), readAll(reader));
++	}
++
++	private JdbcPagingItemReader<Integer> createItemReader(DataSource dataSource, RowMapper<Integer> rowMapper)
++			throws Exception {
++		JdbcPagingItemReader<Integer> reader = new JdbcPagingItemReaderBuilder<Integer>().name("fooReader")
++			.dataSource(dataSource)
++			.selectClause("select ID")
++			.fromClause("from T_FOOS")
++			.sortKeys(Map.of("ID", Order.ASCENDING))
++			.rowMapper(rowMapper)
++			.pageSize(2)
++			.build();
++		reader.open(new ExecutionContext());
++		return reader;
++	}
++
++	private List<Integer> readAll(JdbcPagingItemReader<Integer> reader) throws Exception {
++		List<Integer> items = new ArrayList<>();
++		Integer item;
++		while ((item = reader.read()) != null) {
++			items.add(item);
++		}
++		return items;
++	}
++
++}
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderReadFailureTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderReadFailureTests.java
+new file mode 100644
+index 0000000000..4d32c4d274
+--- /dev/null
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderReadFailureTests.java
+@@ -0,0 +1,106 @@
++/*
++ * Copyright 2026-present the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.springframework.batch.infrastructure.item.database;
++
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Proxy;
++import java.sql.Connection;
++import java.sql.SQLException;
++import java.sql.SQLTransientConnectionException;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++import javax.sql.DataSource;
++
++import jakarta.persistence.EntityManagerFactory;
++import jakarta.persistence.PersistenceException;
++import org.junit.jupiter.api.Test;
++
++import org.springframework.batch.infrastructure.item.ExecutionContext;
++import org.springframework.batch.infrastructure.item.sample.Foo;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.jdbc.datasource.DelegatingDataSource;
++import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
++import org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter;
++import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++/**
++ * Tests for {@link JpaPagingItemReader} reading again after a failed page query, as a
++ * retry of {@link JpaPagingItemReader#read()} does.
++ *
++ * @author WooSeung Kim
++ */
++@SpringJUnitConfig(locations = "classpath:data-source-context.xml")
++class JpaPagingItemReaderReadFailureTests {
++
++	@Autowired
++	private DataSource dataSource;
++
++	@Test
++	void readAfterFailedFirstPageQueryReadsFirstPageAgain() throws Exception {
++		AtomicBoolean fail = new AtomicBoolean(true);
++		DataSource dataSource = new DelegatingDataSource(this.dataSource) {
++			@Override
++			public Connection getConnection() throws SQLException {
++				Connection connection = super.getConnection();
++				return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
++						new Class<?>[] { Connection.class }, (proxy, method, args) -> {
++							if (method.getName().equals("prepareStatement") && fail.getAndSet(false)) {
++								throw new SQLTransientConnectionException("Connection reset");
++							}
++							try {
++								return method.invoke(connection, args);
++							}
++							catch (InvocationTargetException e) {
++								throw e.getTargetException();
++							}
++						});
++			}
++		};
++		JpaPagingItemReader<Foo> reader = new JpaPagingItemReader<>(createEntityManagerFactory(dataSource));
++		reader.setQueryString("select f from Foo f order by f.id");
++		reader.setPageSize(2);
++		reader.afterPropertiesSet();
++		reader.open(new ExecutionContext());
++
++		assertThrows(PersistenceException.class, reader::read);
++		assertEquals(List.of(1, 2, 3, 4, 5), readAllIds(reader));
++		reader.close();
++	}
++
++	private EntityManagerFactory createEntityManagerFactory(DataSource dataSource) {
++		LocalContainerEntityManagerFactoryBean factoryBean = new LocalContainerEntityManagerFactoryBean();
++		factoryBean.setDataSource(dataSource);
++		factoryBean.setJpaVendorAdapter(new HibernateJpaVendorAdapter());
++		factoryBean.setPersistenceUnitName("foo");
++		factoryBean.afterPropertiesSet();
++		return factoryBean.getObject();
++	}
++
++	private List<Integer> readAllIds(JpaPagingItemReader<Foo> reader) throws Exception {
++		List<Integer> ids = new ArrayList<>();
++		Foo foo;
++		while ((foo = reader.read()) != null) {
++			ids.add(foo.getId());
++		}
++		return ids;
++	}
++
++}
+

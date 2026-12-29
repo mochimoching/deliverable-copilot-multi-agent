@@ -1,0 +1,137 @@
+Issue #5142: Deprecate StepExecution convenience getters for JobExecution id and parameters
+Reference: PR #5533 (2026-09-10T06:48:31Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5533
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/job/JobExecution.java b/spring-batch-core/src/main/java/org/springframework/batch/core/job/JobExecution.java
+index 672fc36627..e8360094ef 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/job/JobExecution.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/job/JobExecution.java
+@@ -43,6 +43,7 @@
+  * @author Mahmoud Ben Hassine
+  * @author Dimitrios Liapis
+  * @author Taeik Lim
++ * @author Yanming Zhou
+  *
+  */
+ public class JobExecution extends Entity {
+@@ -159,9 +160,10 @@ public void upgradeStatus(BatchStatus status) {
+ 	 * Convenience getter for the {@code id} of the enclosing job instance. Useful for DAO
+ 	 * implementations.
+ 	 * @return the {@code id} of the enclosing job instance.
++	 * @deprecated use {@code getJobInstance().getId()} instead. Scheduled for removal in
++	 * version 7.0.
+ 	 */
+-	// TODO why is that needed for DAO implementations? should not be needed with the new
+-	// model
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	public long getJobInstanceId() {
+ 		return this.jobInstance.getId();
+ 	}
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
+index acc7124fef..62e9362e8f 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
+@@ -107,7 +107,7 @@ public JobInstance getJobInstance(long instanceId) {
+ 
+ 	@Override
+ 	public JobInstance getJobInstance(JobExecution jobExecution) {
+-		return getJobInstance(jobExecution.getJobInstanceId());
++		return getJobInstance(jobExecution.getJobInstance().getId());
+ 	}
+ 
+ 	@Override
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/job/SimpleJobTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/job/SimpleJobTests.java
+index 973967f68a..3610cee575 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/job/SimpleJobTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/job/SimpleJobTests.java
+@@ -493,7 +493,7 @@ private void checkRepository(BatchStatus status, ExitStatus exitStatus) {
+ 		assertEquals(jobInstance,
+ 				this.jobRepository.getLastJobExecution(job.getName(), jobParameters).getJobInstance());
+ 		JobExecution jobExecution = this.jobRepository.getJobExecutions(jobInstance).get(0);
+-		assertEquals(jobInstance.getId(), jobExecution.getJobInstanceId());
++		assertEquals(jobInstance.getId(), jobExecution.getJobInstance().getId());
+ 		assertEquals(status, jobExecution.getStatus());
+ 		if (exitStatus != null) {
+ 			assertEquals(exitStatus.getExitCode(), jobExecution.getExitStatus().getExitCode());
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/job/flow/FlowJobTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/job/flow/FlowJobTests.java
+index 3ea51f5bd5..667346bede 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/job/flow/FlowJobTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/job/flow/FlowJobTests.java
+@@ -717,7 +717,7 @@ private StepExecution getStepExecution(JobExecution jobExecution, String stepNam
+ 	private void checkRepository(BatchStatus status, ExitStatus exitStatus) {
+ 		JobInstance jobInstance = this.jobExecution.getJobInstance();
+ 		JobExecution other = this.jobRepository.getJobExecutions(jobInstance).get(0);
+-		assertEquals(jobInstance.getId(), other.getJobInstanceId());
++		assertEquals(jobInstance.getId(), other.getJobInstance().getId());
+ 		assertEquals(status, other.getStatus());
+ 		if (exitStatus != null) {
+ 			assertEquals(exitStatus.getExitCode(), other.getExitStatus().getExitCode());
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/MongoDBJobExplorerIntegrationTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/MongoDBJobExplorerIntegrationTests.java
+index 177c6905b6..41126294ee 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/MongoDBJobExplorerIntegrationTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/MongoDBJobExplorerIntegrationTests.java
+@@ -79,7 +79,7 @@ void testGetJobExecutionById(@Autowired JobOperator jobOperator, @Autowired Job
+ 		// then
+ 		assertNotNull(actual);
+ 		assertNotNull(actual.getJobInstance());
+-		assertEquals(jobExecution.getJobInstanceId(), actual.getJobInstanceId());
++		assertEquals(jobExecution.getJobInstance().getId(), actual.getJobInstance().getId());
+ 		assertFalse(actual.getExecutionContext().isEmpty());
+ 	}
+ 
+diff --git a/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java b/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
+index 51e01ade65..dfbacfd746 100644
+--- a/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
++++ b/spring-batch-integration/src/main/java/org/springframework/batch/integration/chunk/ChunkMessageChannelItemWriter.java
+@@ -335,7 +335,7 @@ public StepContribution createStepContribution() {
+ 		}
+ 
+ 		public Long getJobInstanceId() {
+-			return stepExecution.getJobExecution().getJobInstanceId();
++			return stepExecution.getJobExecution().getJobInstance().getId();
+ 		}
+ 
+ 		public void setStepExecution(StepExecution stepExecution) {
+diff --git a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
+index 10ddf7b4ab..11dc809d6d 100644
+--- a/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
++++ b/spring-batch-integration/src/test/java/org/springframework/batch/integration/chunk/ChunkMessageItemWriterIntegrationTests.java
+@@ -162,8 +162,8 @@ void testSimulatedRestart() throws Exception {
+ 		stepExecution.getExecutionContext().putInt(ChunkMessageChannelItemWriter.EXPECTED, 6);
+ 		stepExecution.getExecutionContext().putInt(ChunkMessageChannelItemWriter.ACTUAL, 4);
+ 		// And make the back log real
+-		requests.send(getSimpleMessage(stepExecution.getJobExecution().getJobInstanceId(), "foo"));
+-		requests.send(getSimpleMessage(stepExecution.getJobExecution().getJobInstanceId(), "bar"));
++		requests.send(getSimpleMessage(stepExecution.getJobExecution().getJobInstance().getId(), "foo"));
++		requests.send(getSimpleMessage(stepExecution.getJobExecution().getJobInstance().getId(), "bar"));
+ 		step.execute(stepExecution);
+ 
+ 		waitForResults(8, 10);
+diff --git a/spring-batch-samples/src/main/java/org/springframework/batch/samples/common/StagingItemReader.java b/spring-batch-samples/src/main/java/org/springframework/batch/samples/common/StagingItemReader.java
+index c9080ecbf4..f4681cb5cc 100644
+--- a/spring-batch-samples/src/main/java/org/springframework/batch/samples/common/StagingItemReader.java
++++ b/spring-batch-samples/src/main/java/org/springframework/batch/samples/common/StagingItemReader.java
+@@ -86,7 +86,7 @@ private List<Long> retrieveKeys() {
+ 
+ 					(rs, rowNum) -> rs.getLong(1),
+ 
+-					stepExecution.getJobExecution().getJobInstanceId(), StagingItemWriter.NEW);
++					stepExecution.getJobExecution().getJobInstance().getId(), StagingItemWriter.NEW);
+ 
+ 		}
+ 		finally {
+diff --git a/spring-batch-samples/src/main/java/org/springframework/batch/samples/common/StagingItemWriter.java b/spring-batch-samples/src/main/java/org/springframework/batch/samples/common/StagingItemWriter.java
+index 1a9a628b2d..4b845b599d 100644
+--- a/spring-batch-samples/src/main/java/org/springframework/batch/samples/common/StagingItemWriter.java
++++ b/spring-batch-samples/src/main/java/org/springframework/batch/samples/common/StagingItemWriter.java
+@@ -89,7 +89,7 @@ public void setValues(PreparedStatement ps, int i) throws SQLException {
+ 								"Item ordering must be preserved in batch sql update");
+ 
+ 						ps.setLong(1, incrementer.nextLongValue());
+-						ps.setLong(2, stepExecution.getJobExecution().getJobInstanceId());
++						ps.setLong(2, stepExecution.getJobExecution().getJobInstance().getId());
+ 						ps.setBytes(3, SerializationUtils.serialize(itemIterator.next()));
+ 						ps.setString(4, NEW);
+ 					}
+

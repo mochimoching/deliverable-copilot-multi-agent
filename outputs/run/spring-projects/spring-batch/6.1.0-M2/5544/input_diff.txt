@@ -1,0 +1,494 @@
+Issue #5544: Repository/DAO-level count methods cannot soundly validate job/step existence
+Reference: Commit db57cf5f3e8a (2026-09-17T23:08:22Z)
+URL: https://github.com/spring-projects/spring-batch/commit/db57cf5f3e8a2f6d7bd026f31536bce25c26c366
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/job/SimpleStepHandler.java b/spring-batch-core/src/main/java/org/springframework/batch/core/job/SimpleStepHandler.java
+index 14c4984e15..f45201dabe 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/job/SimpleStepHandler.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/job/SimpleStepHandler.java
+@@ -24,7 +24,6 @@
+ import org.springframework.batch.core.repository.JobRepository;
+ import org.springframework.batch.core.launch.JobRestartException;
+ import org.springframework.batch.core.step.AbstractStep;
+-import org.springframework.batch.core.step.NoSuchStepException;
+ import org.springframework.batch.core.step.Step;
+ import org.springframework.batch.core.step.StepExecution;
+ import org.springframework.batch.infrastructure.item.ExecutionContext;
+@@ -210,13 +209,7 @@ protected boolean shouldStart(StepExecution lastStepExecution, JobExecution jobE
+ 		}
+ 
+ 		JobInstance jobInstance = jobExecution.getJobInstance();
+-		long stepExecutionCount = 0;
+-		try {
+-			stepExecutionCount = jobRepository.getStepExecutionCount(jobInstance, step.getName());
+-		}
+-		catch (NoSuchStepException e) {
+-			throw new JobRestartException("Unable to count step executions for job instance " + jobInstance.getId(), e);
+-		}
++		long stepExecutionCount = jobRepository.countStepExecutions(jobInstance, step.getName());
+ 		if (stepExecutionCount < step.getStartLimit()) {
+ 			// step start count is less than start max, return true
+ 			return true;
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/job/flow/JobFlowExecutor.java b/spring-batch-core/src/main/java/org/springframework/batch/core/job/flow/JobFlowExecutor.java
+index fd408ef407..96d358742a 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/job/flow/JobFlowExecutor.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/job/flow/JobFlowExecutor.java
+@@ -24,7 +24,6 @@
+ import org.springframework.batch.core.job.JobExecution;
+ import org.springframework.batch.core.job.JobInterruptedException;
+ import org.springframework.batch.core.job.StartLimitExceededException;
+-import org.springframework.batch.core.step.NoSuchStepException;
+ import org.springframework.batch.core.step.Step;
+ import org.springframework.batch.core.step.StepExecution;
+ import org.springframework.batch.core.job.StepHandler;
+@@ -87,14 +86,7 @@ public String executeStep(Step step)
+ 	}
+ 
+ 	private boolean isStepRestart(Step step) {
+-		long count = 0;
+-		try {
+-			count = jobRepository.getStepExecutionCount(execution.getJobInstance(), step.getName());
+-		}
+-		catch (NoSuchStepException e) {
+-			return false;
+-		}
+-		return count > 0;
++		return jobRepository.countStepExecutions(execution.getJobInstance(), step.getName()) > 0;
+ 	}
+ 
+ 	@Override
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/JobRepository.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/JobRepository.java
+index cf7b4cd17b..e7fa9cba81 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/JobRepository.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/JobRepository.java
+@@ -137,11 +137,29 @@ default List<JobInstance> findJobInstances(String jobName) {
+ 	 * repository.
+ 	 * @throws NoSuchJobException thrown when there is no {@link JobInstance} for the
+ 	 * jobName specified.
++	 * @deprecated since 6.1 in favor of {@link #countJobInstances(String)}. The job
++	 * repository has no access to the registry of known jobs, so it cannot soundly
++	 * determine whether a job name is unknown as opposed to simply never having been
++	 * persisted yet; validating that a job name is known is a concern of the job operator
++	 * at start/restart time. Scheduled for removal in 7.0.
+ 	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	default long getJobInstanceCount(String jobName) throws NoSuchJobException {
+ 		throw new UnsupportedOperationException();
+ 	}
+ 
++	/**
++	 * Query the repository for the number of unique {@link JobInstance} objects
++	 * associated with the supplied job name.
++	 * @param jobName The name of the job for which to query.
++	 * @return the number of {@link JobInstance}s that exist within the associated job
++	 * repository, or {@code 0} if none is found.
++	 * @since 6.1
++	 */
++	default long countJobInstances(String jobName) {
++		throw new UnsupportedOperationException();
++	}
++
+ 	/*
+ 	 * ===================================================================================
+ 	 * Job execution operations
+@@ -254,11 +272,28 @@ default Set<JobExecution> findRunningJobExecutions(String jobName) {
+ 	 * @param jobInstance {@link JobInstance} instance containing the step executions.
+ 	 * @param stepName the name of the step execution that might have run.
+ 	 * @return the execution count of the step within the given job instance.
++	 * @deprecated since 6.1 in favor of
++	 * {@link #countStepExecutions(JobInstance, String)}. The job repository has no access
++	 * to the job's step definitions, so it cannot soundly determine whether a step name
++	 * is unknown as opposed to simply never having run yet for this job instance.
++	 * Scheduled for removal in 7.0.
+ 	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	default long getStepExecutionCount(JobInstance jobInstance, String stepName) throws NoSuchStepException {
+ 		throw new UnsupportedOperationException();
+ 	}
+ 
++	/**
++	 * @param jobInstance {@link JobInstance} instance containing the step executions.
++	 * @param stepName the name of the step execution that might have run.
++	 * @return the execution count of the step within the given job instance, or {@code 0}
++	 * if none is found.
++	 * @since 6.1
++	 */
++	default long countStepExecutions(JobInstance jobInstance, String stepName) {
++		throw new UnsupportedOperationException();
++	}
++
+ 	/*
+ 	 * ===================================================================================
+ 	 * Write operations
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/JobInstanceDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/JobInstanceDao.java
+index b2ef2015d1..24212a8254 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/JobInstanceDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/JobInstanceDao.java
+@@ -149,9 +149,26 @@ default List<Long> getJobInstanceIds(String jobName) {
+ 	 * @return the number of {@link JobInstance}s that exist within the associated job
+ 	 * repository
+ 	 * @throws NoSuchJobException thrown if no Job has the jobName specified.
++	 * @deprecated since 6.1 in favor of {@link #countJobInstances(String)}. This DAO has
++	 * no access to the registry of known jobs, so it cannot soundly determine whether a
++	 * job name is unknown as opposed to simply never having been persisted yet. Scheduled
++	 * for removal in 7.0.
+ 	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	long getJobInstanceCount(String jobName) throws NoSuchJobException;
+ 
++	/**
++	 * Query the repository for the number of unique {@link JobInstance}s associated with
++	 * the supplied job name.
++	 * @param jobName the name of the job to query for
++	 * @return the number of {@link JobInstance}s that exist within the associated job
++	 * repository, or {@code 0} if none is found
++	 * @since 6.1
++	 */
++	default long countJobInstances(String jobName) {
++		throw new UnsupportedOperationException();
++	}
++
+ 	/**
+ 	 * Delete the job instance. This method is not expected to delete the associated job
+ 	 * executions. If this is needed, clients of this method should do that manually.
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDao.java
+index ce01156430..f8e09368e5 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/jdbc/JdbcJobInstanceDao.java
+@@ -291,11 +291,24 @@ public JobInstance getJobInstance(JobExecution jobExecution) {
+ 		}
+ 	}
+ 
++	/**
++	 * @deprecated since 6.1 in favor of {@link #countJobInstances(String)}. Scheduled for
++	 * removal in 7.0.
++	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	@Override
+ 	public long getJobInstanceCount(String jobName) throws NoSuchJobException {
+ 		if (!getJobNames().contains(jobName)) {
+ 			throw new NoSuchJobException("No job instances were found for job name " + jobName);
+ 		}
++		return countJobInstances(jobName);
++	}
++
++	/**
++	 * @since 6.1
++	 */
++	@Override
++	public long countJobInstances(String jobName) {
+ 		return getJdbcTemplate().queryForObject(getQuery(COUNT_JOBS_WITH_NAME), Long.class, jobName);
+ 	}
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
+index a72d78b7a0..f6c35088ce 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
+@@ -208,11 +208,24 @@ public List<JobInstance> findJobInstancesByName(String jobName, int start, int c
+ 		return getJobInstances(jobName, start, count);
+ 	}
+ 
++	/**
++	 * @deprecated since 6.1 in favor of {@link #countJobInstances(String)}. Scheduled for
++	 * removal in 7.0.
++	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	@Override
+ 	public long getJobInstanceCount(String jobName) throws NoSuchJobException {
+ 		if (!getJobNames().contains(jobName)) {
+ 			throw new NoSuchJobException("No job instances were found for job name " + jobName);
+ 		}
++		return countJobInstances(jobName);
++	}
++
++	/**
++	 * @since 6.1
++	 */
++	@Override
++	public long countJobInstances(String jobName) {
+ 		Query query = query(where("jobName").is(jobName));
+ 		return this.mongoOperations.count(query, getCollectionName(COLLECTION_NAME));
+ 	}
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/JobExplorer.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/JobExplorer.java
+index d25be49132..424185bc17 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/JobExplorer.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/JobExplorer.java
+@@ -166,11 +166,25 @@ default boolean isJobInstanceExists(String jobName, JobParameters jobParameters)
+ 	 * repository.
+ 	 * @throws NoSuchJobException thrown when there is no {@link JobInstance} for the
+ 	 * jobName specified.
++	 * @deprecated since 6.1 in favor of {@link #countJobInstances(String)}.
+ 	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	default long getJobInstanceCount(String jobName) throws NoSuchJobException {
+ 		throw new UnsupportedOperationException();
+ 	}
+ 
++	/**
++	 * Query the repository for the number of unique {@link JobInstance} objects
++	 * associated with the supplied job name.
++	 * @param jobName The name of the job for which to query.
++	 * @return the number of {@link JobInstance}s that exist within the associated job
++	 * repository, or {@code 0} if none is found.
++	 * @since 6.1
++	 */
++	default long countJobInstances(String jobName) {
++		throw new UnsupportedOperationException();
++	}
++
+ 	/*
+ 	 * ===================================================================================
+ 	 * Job execution operations
+@@ -286,9 +300,23 @@ default Set<JobExecution> findRunningJobExecutions(String jobName) {
+ 	 * @param jobInstance {@link JobInstance} instance containing the step executions.
+ 	 * @param stepName the name of the step execution that might have run.
+ 	 * @return the execution count of the step within the given job instance.
++	 * @deprecated since 6.1 in favor of
++	 * {@link #countStepExecutions(JobInstance, String)}.
+ 	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	default long getStepExecutionCount(JobInstance jobInstance, String stepName) throws NoSuchStepException {
+ 		throw new UnsupportedOperationException();
+ 	}
+ 
++	/**
++	 * @param jobInstance {@link JobInstance} instance containing the step executions.
++	 * @param stepName the name of the step execution that might have run.
++	 * @return the execution count of the step within the given job instance, or {@code 0}
++	 * if none is found.
++	 * @since 6.1
++	 */
++	default long countStepExecutions(JobInstance jobInstance, String stepName) {
++		throw new UnsupportedOperationException();
++	}
++
+ }
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/SimpleJobExplorer.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/SimpleJobExplorer.java
+index cf0de06da5..fbe896afc5 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/SimpleJobExplorer.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/SimpleJobExplorer.java
+@@ -143,11 +143,23 @@ public List<JobInstance> getJobInstances(String jobName, int start, int count) {
+ 		return jobInstanceDao.getJobInstances(jobName, start, count);
+ 	}
+ 
++	/**
++	 * @deprecated since 6.1 in favor of {@link #countJobInstances(String)}.
++	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	@Override
+ 	public long getJobInstanceCount(String jobName) throws NoSuchJobException {
+ 		return jobInstanceDao.getJobInstanceCount(jobName);
+ 	}
+ 
++	/**
++	 * @since 6.1
++	 */
++	@Override
++	public long countJobInstances(String jobName) {
++		return jobInstanceDao.countJobInstances(jobName);
++	}
++
+ 	/*
+ 	 * ===================================================================================
+ 	 * Job execution operations
+@@ -278,10 +290,21 @@ public StepExecution getStepExecution(long jobExecutionId, long executionId) {
+ 	/**
+ 	 * @return number of executions of the step within given job instance
+ 	 */
++	/**
++	 * @deprecated since 6.1 in favor of
++	 * {@link #countStepExecutions(JobInstance, String)}.
++	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	@Override
+ 	public long getStepExecutionCount(JobInstance jobInstance, String stepName) throws NoSuchStepException {
+-		// TODO verify that the step exists for the job instance and throw
+-		// NoSuchStepException if not
++		return countStepExecutions(jobInstance, stepName);
++	}
++
++	/**
++	 * @since 6.1
++	 */
++	@Override
++	public long countStepExecutions(JobInstance jobInstance, String stepName) {
+ 		return stepExecutionDao.countStepExecutions(jobInstance, stepName);
+ 	}
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/support/ResourcelessJobRepository.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/support/ResourcelessJobRepository.java
+index 54c6c54b23..24b456e717 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/support/ResourcelessJobRepository.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/support/ResourcelessJobRepository.java
+@@ -162,12 +162,25 @@ public boolean isJobInstanceExists(String jobName, JobParameters jobParameters)
+ 		return false;
+ 	}
+ 
++	/**
++	 * @deprecated since 6.1 in favor of {@link #countJobInstances(String)}. Scheduled for
++	 * removal in 7.0.
++	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	@Override
+ 	public long getJobInstanceCount(String jobName) throws NoSuchJobException {
+ 		if (!getJobNames().contains(jobName)) {
+ 			throw new NoSuchJobException("No job instances were found for job name " + jobName);
+ 		}
+-		return 1;
++		return countJobInstances(jobName);
++	}
++
++	/**
++	 * @since 6.1
++	 */
++	@Override
++	public long countJobInstances(String jobName) {
++		return getJobNames().contains(jobName) ? 1 : 0;
+ 	}
+ 
+ 	@Override
+@@ -317,8 +330,21 @@ public StepExecution createStepExecution(String stepName, JobExecution jobExecut
+ 			.orElse(null);
+ 	}
+ 
++	/**
++	 * @deprecated since 6.1 in favor of
++	 * {@link #countStepExecutions(JobInstance, String)}. Scheduled for removal in 7.0.
++	 */
++	@Deprecated(since = "6.1", forRemoval = true)
+ 	@Override
+ 	public long getStepExecutionCount(JobInstance jobInstance, String stepName) {
++		return countStepExecutions(jobInstance, stepName);
++	}
++
++	/**
++	 * @since 6.1
++	 */
++	@Override
++	public long countStepExecutions(JobInstance jobInstance, String stepName) {
+ 		if (this.jobExecution == null || !(this.jobExecution.getJobInstance().getId() == jobInstance.getId())) {
+ 			throw new IllegalStateException(
+ 					"The job instance passed as a parameter is not recognized by this job repository");
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/AbstractJobRepositoryIntegrationTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/AbstractJobRepositoryIntegrationTests.java
+index 98e19f933f..f57be6a148 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/AbstractJobRepositoryIntegrationTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/AbstractJobRepositoryIntegrationTests.java
+@@ -130,7 +130,7 @@ void testGetStepExecutionCountAndLastStepExecution() throws Exception {
+ 		JobExecution firstJobExec = jobRepository.createJobExecution(jobInstance, jobParameters, executionContext);
+ 		StepExecution firstStepExec = jobRepository.createStepExecution(step.getName(), firstJobExec);
+ 
+-		assertEquals(1, jobRepository.getStepExecutionCount(firstJobExec.getJobInstance(), step.getName()));
++		assertEquals(1, jobRepository.countStepExecutions(firstJobExec.getJobInstance(), step.getName()));
+ 		assertEquals(firstStepExec, jobRepository.getLastStepExecution(firstJobExec.getJobInstance(), step.getName()));
+ 
+ 		// first execution failed
+@@ -148,7 +148,7 @@ void testGetStepExecutionCountAndLastStepExecution() throws Exception {
+ 		JobExecution secondJobExec = jobRepository.createJobExecution(jobInstance, jobParameters, executionContext);
+ 		StepExecution secondStepExec = jobRepository.createStepExecution(step.getName(), firstJobExec);
+ 
+-		assertEquals(2, jobRepository.getStepExecutionCount(secondJobExec.getJobInstance(), step.getName()));
++		assertEquals(2, jobRepository.countStepExecutions(secondJobExec.getJobInstance(), step.getName()));
+ 		assertEquals(secondStepExec,
+ 				jobRepository.getLastStepExecution(secondJobExec.getJobInstance(), step.getName()));
+ 	}
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/ResourcelessJobRepositoryTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/ResourcelessJobRepositoryTests.java
+index 938ea84ac7..0522ccc0e8 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/ResourcelessJobRepositoryTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/repository/support/ResourcelessJobRepositoryTests.java
+@@ -250,6 +250,34 @@ void getJobInstanceCountWithCorrectJobName() throws Exception {
+ 		assertEquals(1L, count);
+ 	}
+ 
++	@Test
++	void countJobInstancesWithUnknownJobName() {
++		// given
++		String jobName = "job";
++		JobParameters jobParameters = new JobParameters();
++		jobRepository.createJobInstance(jobName, jobParameters);
++
++		// when
++		long count = jobRepository.countJobInstances("differentJob");
++
++		// then
++		assertEquals(0L, count);
++	}
++
++	@Test
++	void countJobInstancesWithCorrectJobName() {
++		// given
++		String jobName = "job";
++		JobParameters jobParameters = new JobParameters();
++		jobRepository.createJobInstance(jobName, jobParameters);
++
++		// when
++		long count = jobRepository.countJobInstances(jobName);
++
++		// then
++		assertEquals(1L, count);
++	}
++
+ 	@Test
+ 	void getJobExecutionWithDifferentId() {
+ 		// given
+@@ -447,4 +475,38 @@ void deleteJobExecutionWithDifferentId() {
+ 		assertEquals(jobExecution, jobRepository.getJobExecution(jobExecution.getId()));
+ 	}
+ 
++	@Test
++	void countStepExecutionsForUnknownStepName() {
++		// given
++		String jobName = "job";
++		JobParameters jobParameters = new JobParameters();
++		JobInstance jobInstance = jobRepository.createJobInstance(jobName, jobParameters);
++		JobExecution jobExecution = jobRepository.createJobExecution(jobInstance, jobParameters,
++				new ExecutionContext());
++		jobRepository.createStepExecution("step", jobExecution);
++
++		// when
++		long count = jobRepository.countStepExecutions(jobInstance, "unknownStep");
++
++		// then
++		assertEquals(0L, count);
++	}
++
++	@Test
++	void countStepExecutionsForKnownStepName() {
++		// given
++		String jobName = "job";
++		JobParameters jobParameters = new JobParameters();
++		JobInstance jobInstance = jobRepository.createJobInstance(jobName, jobParameters);
++		JobExecution jobExecution = jobRepository.createJobExecution(jobInstance, jobParameters,
++				new ExecutionContext());
++		jobRepository.createStepExecution("step", jobExecution);
++
++		// when
++		long count = jobRepository.countStepExecutions(jobInstance, "step");
++
++		// then
++		assertEquals(1L, count);
++	}
++
+ }
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/TaskletStepExceptionTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/TaskletStepExceptionTests.java
+index 16ed093a52..e0fb15ee3a 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/TaskletStepExceptionTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/step/item/TaskletStepExceptionTests.java
+@@ -521,7 +521,7 @@ public StepExecution getLastStepExecution(JobInstance jobInstance, String stepNa
+ 		}
+ 
+ 		@Override
+-		public long getStepExecutionCount(JobInstance jobInstance, String stepName) {
++		public long countStepExecutions(JobInstance jobInstance, String stepName) {
+ 			return 0;
+ 		}
+ 
+diff --git a/spring-batch-docs/modules/ROOT/pages/whatsnew.adoc b/spring-batch-docs/modules/ROOT/pages/whatsnew.adoc
+index 6f3223104d..af4e76e4ba 100644
+--- a/spring-batch-docs/modules/ROOT/pages/whatsnew.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/whatsnew.adoc
+@@ -338,3 +338,4 @@ The following features have been deprecated in Spring Batch 6.1:
+ * Deprecate `RepositoryItemReader#setSorts(Map)` and `RepositoryItemReader#setRepository(PagingAndSortingRepository)` in favor of passing the sorts and the repository to the constructor, scheduled for removal in version 7.0
+ * Deprecate `RepositoryItemWriter#setRepository(CrudRepository)` in favor of passing the repository to the constructor, scheduled for removal in version 7.0
+ * Deprecate `org.springframework.batch.integration.async.AsyncItemProcessor`, `org.springframework.batch.integration.async.AsyncItemWriter`, and `org.springframework.batch.integration.chunk.ChunkTaskExecutorItemWriter` in favor of their counterparts in `org.springframework.batch.core.step.item`, see the xref:whatsnew.adoc#async-processing-apis-and-local-chunking-moved-to-core[Async processing APIs and local chunking moved to `spring-batch-core`] section for more details
++* Deprecate `JobRepository#getJobInstanceCount(String)`, `JobExplorer#getJobInstanceCount(String)`, and `JobInstanceDao#getJobInstanceCount(String)` in favor of `countJobInstances(String)`, and `JobRepository#getStepExecutionCount(JobInstance, String)` and `JobExplorer#getStepExecutionCount(JobInstance, String)` in favor of `countStepExecutions(JobInstance, String)`. These methods cannot soundly determine whether a job or step name is unknown, as opposed to simply never having been persisted or executed yet; that validation belongs at the job operator level, where the job registry is available. Scheduled for removal in version 7.0
+

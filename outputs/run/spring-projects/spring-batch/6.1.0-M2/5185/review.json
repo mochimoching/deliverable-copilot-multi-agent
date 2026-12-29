@@ -1,0 +1,41 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "must",
+      "location": "対応方針 >「`ChunkTaskExecutorItemWriter`の内部変更」および「アップグレード時の作業」の冒頭「旧クラスが残るため、既存のコードは当面そのまま使える見込みですが」",
+      "reason": "旧`ChunkTaskExecutorItemWriter`は新クラスを継承するだけなので、importを変えなくても、バージョンを上げた時点で新しい実装が動きます。今の書き方では「importを変えるまで動作は従来のまま」と読めるため、Local Chunkingの利用者が回帰確認を省くおそれがあります。",
+      "fix": "「アップグレード時の作業」の冒頭文の直後に、「旧`ChunkTaskExecutorItemWriter`も新クラスを継承しているため、importを変えなくても内部変更は適用される」と1文で加える。あわせて番号リストに、「Local Chunkingを使っている場合は、書き込み件数・スキップ件数・失敗時のステップの状態をテストで確認する」という項目を追加する。"
+    },
+    {
+      "severity": "should",
+      "location": "「`ChunkTaskExecutorItemWriter`の内部変更」の1つ目の箇条書き「`integration`側のクラスへの依存を解消」",
+      "reason": "`ChunkRequest`／`ChunkResponse`、`ChunkProcessorChunkRequestHandler`、`StepContribution`が説明なしに並んでいます。中堅エンジニアが普段触れない内部クラスなので、ここでつまずきます。読んでも、自分の業務に関係があるのか判断できません。",
+      "fix": "`ChunkRequest`／`ChunkResponse`と`ChunkProcessorChunkRequestHandler`の列挙をやめ、「Remote Chunking用の内部クラスを経由せず、`ChunkProcessor`を直接呼ぶようになった。これで`spring-batch-integration`なしで動く」という意味の説明に置き換える。`StepContribution`を残すなら、直後に「チャンクごとの処理件数や終了状態を一時的に保持するオブジェクト」と補足する。"
+    },
+    {
+      "severity": "should",
+      "location": "「`ChunkTaskExecutorItemWriter`の内部変更」の2つ目の箇条書き「前回の結果が次の集計に混ざらなくなると考えられます」",
+      "reason": "推測の形で書かれていますが、diffのテスト`stateIsResetBeforeEachStep`が、2回目のステップ実行の書き込み件数とコミット件数が0になることを検証しています。また「前回の結果が混ざる」が何の値の話か分からず、読者が自分のジョブに関係するか判断できません。",
+      "fix": "「考えられます」を断定に改め、根拠として`stateIsResetBeforeEachStep`でこの動作が検証されていることを添える。影響は「同じBeanを同一JVM内の複数のステップ実行で使い回しても、前回の書き込み件数やコミット件数が次の`StepExecution`に加算されない」のように、対象の値を挙げて書く。"
+    },
+    {
+      "severity": "should",
+      "location": "「`ChunkTaskExecutorItemWriter`の内部変更」末尾のシーケンス図",
+      "reason": "直前の文で「基本の流れは変わりません」と述べた内容を、図でもう一度説明しています。変更点は`beforeStep`でのクリアだけで、箇条書きで説明済みです。読者は変わっていない部分まで読まされ、肝心の「アップグレード時の作業」にたどり着くのが遅れます。",
+      "fix": "シーケンス図を削除し、直前の「ワーカーに処理を渡し、`afterStep`で結果を待って集計する基本の流れは変わりません。」の1文だけを残す。"
+    },
+    {
+      "severity": "should",
+      "location": "「issue 本文と diff の齟齬・未確認点」の「機能への影響」の項目",
+      "reason": "「内部実装の変更と`beforeStep`での初期化の追加がありました」は「内部変更」の節の繰り返しです。かっこ書きの例外と「この例外に当たり」の対応も一読では分からず、結局、機能への影響があるのかないのかがつかめません。",
+      "fix": "文を2つに分ける。1文目は「issueでは、importが変わるだけで機能への影響はないと説明されている」とする。2文目は「ただし`ChunkTaskExecutorItemWriter`は`spring-batch-integration`のAPIを使っていたため、内部実装も変わった（詳細は「内部変更」の節を参照）」とし、`beforeStep`の再説明は削る。"
+    },
+    {
+      "severity": "nit",
+      "location": "「原因」の選択肢の表、および「対応方針」の「`integration`側のクラス」「`core`側には3クラスのテスト」",
+      "reason": "同じモジュールが`spring-batch-core`と`core`、`spring-batch-integration`と`integration`の2通りで書かれています。`integration.async`のようなパッケージ名も出てくるため、モジュールとパッケージのどちらを指すのか迷います。",
+      "fix": "モジュールを指す`core`と`integration`を、すべて`spring-batch-core`と`spring-batch-integration`に統一する。"
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+Issue #5486: JpaCursorItemReader.doClose() missing null check on entityManager
+Reference: PR #5541 (2026-09-16T14:36:10Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5541
+
+--- Diff ---
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
+index 584a9c39e7..d55790351a 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
+@@ -257,10 +257,11 @@ private Query createQuery() {
+ 		}
+ 	}
+ 
+-	@SuppressWarnings("DataFlowIssue")
+ 	@Override
+ 	protected void doClose() throws Exception {
+-		entityManager.close();
++		if (this.entityManager != null) {
++			this.entityManager.close();
++		}
+ 		super.doClose();
+ 	}
+ 
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderTests.java
+new file mode 100644
+index 0000000000..bf3d8c0c35
+--- /dev/null
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderTests.java
+@@ -0,0 +1,41 @@
++/*
++ * Copyright 2026 the original author or authors.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *          https://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++package org.springframework.batch.infrastructure.item.database;
++
++import jakarta.persistence.EntityManagerFactory;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
++import static org.mockito.Mockito.mock;
++
++/**
++ * @author Seonghun Lee
++ */
++class JpaPagingItemReaderTests {
++
++	@Test
++	void closeShouldNotFailWhenReaderWasNeverOpened() throws Exception {
++		EntityManagerFactory entityManagerFactory = mock(EntityManagerFactory.class);
++		JpaPagingItemReader<Object> reader = new JpaPagingItemReader<>(entityManagerFactory);
++		reader.setQueryString("select f from Foo f");
++		reader.afterPropertiesSet();
++
++		assertDoesNotThrow(reader::close);
++	}
++
++}
+

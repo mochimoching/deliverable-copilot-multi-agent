@@ -1,0 +1,59 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "must",
+      "location": "対応方針 > 業務への影響と対処（箇条書き全体）",
+      "reason": "`@EnableBatchProcessing` を使わない Spring Boot の自動設定は、課題概要の表で「常に欠落する」「回避策は見つかっていない」とされ、最も影響が大きい経路です。しかし、この節にはその利用者向けの項目がなく、該当する読者は自分が何をすべきか判断できません。",
+      "fix": "箇条書きの先頭に「Spring Boot の自動設定を使う場合（`@EnableBatchProcessing` なし）」の項目を追加する。内容は、(1) `ObservationRegistry` Bean を宣言しても `spring.batch.job.launch.count` は記録されない、(2) issue 時点でアプリ側の回避策は見つかっていないため、修正を含むバージョン（6.1.0-M2 以降）への更新が対処になる、の2点とする。"
+    },
+    {
+      "severity": "should",
+      "location": "課題概要の第1段落（「Spring Batch が提供するメトリクスのうち〜」）",
+      "reason": "メトリクスが欠落することは分かりますが、運用で何が困るのかが書かれていません。読者は、自分のバッチ監視に関係する問題かどうかを冒頭で判断できません。",
+      "fix": "第1段落の末尾に「このメトリクスをダッシュボードやアラートに使っていると、ジョブを起動していても起動回数を監視できません」という趣旨の1文を追加する。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針 > 業務への影響と対処の1項目目と2項目目（`ObservationRegistry` Bean の宣言）",
+      "reason": "1項目目は Bean の置き場所と名前しか説明せず、2項目目は Boot 向けに `ObservationRegistry.create()` だけでよいと書いています。Boot を使わない読者がこの形をまねると、ハンドラーが登録されず、メトリクスが記録されません。",
+      "fix": "1項目目に「Spring Boot を使わない場合は、`DefaultMeterObservationHandler` を `ObservationRegistry` に登録する必要がある」と明記する。あわせて translated.md の回避策にある `BatchConfig` のコード例を載せ、Boot の場合はハンドラー登録を省いて `return ObservationRegistry.create();` だけにする、とコメントで示す。"
+    },
+    {
+      "severity": "should",
+      "location": "原因の3点目（「`BatchRegistrar` は、その実行時点で〜」）",
+      "reason": "`BatchRegistrar` は業務で直接触らない内部クラスですが、説明なしに登場します。`observationRegistryRef` が何の設定項目かも書かれていないため、なぜ登録順序で結果が変わるのかを理解しにくくなっています。",
+      "fix": "`BatchRegistrar` の初出の直後に「`@EnableBatchProcessing` を処理し、`jobOperator` などの Bean 定義を登録する内部クラス」という補足を1文入れる。`observationRegistryRef` には「使用する `ObservationRegistry` の Bean 名を指定する `@EnableBatchProcessing` の属性」と添える。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針 > 「issue の修正案と diff の差異」の節全体",
+      "reason": "表の3行のうち「含まれる」の行は直前の「変更内容」の繰り返しです。「両者が矛盾しているのではなく、提案の一部を採用した形です」も、読者の業務判断には役立ちません。独立した節と表にするほどの情報量がなく、影響の説明にたどり着くまでが長くなっています。",
+      "fix": "見出し・導入文・表を削除し、「変更内容」の末尾に2〜3文でまとめる。残す内容は、`getObservationRegistry()` の `NOOP` 固定は変わらず後段のポストプロセッサーが上書きすること、二重記録に関するドキュメントの注記は今回の変更に含まれないこと、の2点とする。"
+    },
+    {
+      "severity": "should",
+      "location": "バグの発生タイミング（「入力情報からは特定できません」「入力情報からは確認できません」「リンクは掲載していません」）",
+      "reason": "「入力情報」は要約の作成過程を指す言葉で、読者には何のことか分かりません。リンクを載せない理由の説明も、読者には不要です。",
+      "fix": "「入力情報からは」を「issue と PR の記載からは」に置き換える。コミットの項目は「issue と PR に記載がなく、特定できません。」の1文に縮め、「リンクは掲載していません」を削除する。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針 > 業務への影響と対処の3項目目（「アップグレード後の確認」）",
+      "reason": "確認の手段が書かれていません。関連する注意（ジョブ実行前は `/actuator/metrics` に表示されない）は離れた「確認時の注意」にあるため、読者は2か所を読み合わせる必要があります。",
+      "fix": "この項目に「Spring Boot Actuator を使っている場合は、ジョブを1回実行した後に `/actuator/metrics` で確認する」と手段を書く。「確認時の注意」の1つ目の内容はここへ移し、元の箇所からは削除して重複を避ける。"
+    },
+    {
+      "severity": "nit",
+      "location": "課題概要 > 確認時の注意の2項目目（「診断用の `static BeanFactoryPostProcessor` の `@Bean` を〜」）",
+      "reason": "不具合を自分で調査する人だけに関係する細かい注意で、何のために追加する Bean なのかも説明されていません。多くの読者はここで読む手が止まります。",
+      "fix": "この項目を削除する。残す場合は、文頭に「登録順序を自分で調査する場合、」と対象者を示す言葉を加える。"
+    },
+    {
+      "severity": "nit",
+      "location": "対応方針 > 変更内容の1文目（「`BatchObservabilityBeanPostProcessor`（`BatchObservabilityBeanPostProcessor.java`）を〜」）",
+      "reason": "クラス名とファイル名が同じで、括弧内は情報を増やさないまま文を長くしています。",
+      "fix": "括弧書きの「（`BatchObservabilityBeanPostProcessor.java`）」を削除する。"
+    }
+  ]
+}

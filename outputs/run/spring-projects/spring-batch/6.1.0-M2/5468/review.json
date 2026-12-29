@@ -1,0 +1,47 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "must",
+      "location": "「原因」の「名前の似た `AFTER_CHUNK_ERROR` は、非推奨の…」の段落",
+      "reason": "`TaskletStep` と `ChunkOrientedStep` の違いが説明されていない。5.x の経験が中心の読者は「チャンク処理も `TaskletStep` で動く」と理解していることが多く、なぜ `ChunkOrientedStep` から呼ばれないのか、自分のステップがどちらに当たるのかを判断できずにつまずく。",
+      "fix": "この段落の直後に1〜2文の補足を入れる。内容は「`ChunkOrientedStep` は 6.0 で追加されたチャンク処理の新しい実装で、`ChunkOrientedStepBuilder` で組み立てる。従来の `SimpleStepBuilder` で組み立てたチャンク処理は `TaskletStep` として動く」とする。"
+    },
+    {
+      "severity": "should",
+      "location": "「業務への影響」",
+      "reason": "見過ごされる処理の例はあるが、自分のバッチが該当するかを見分ける条件がまとまっていない。読者は原因の内部動作まで読まないと、調査が必要かどうかを決められない。",
+      "fix": "段落の冒頭に該当条件を1文で加える。例：「影響を受けるのは、`ChunkOrientedStepBuilder` で組み立てたステップに、`@OnChunkError` を付けたクラスを `listener(Object)` で登録している場合です」。続けて、`@OnChunkError` をソース内で検索すれば該当箇所を洗い出せることも1文で書く。"
+    },
+    {
+      "severity": "should",
+      "location": "「issue 本文と diff の整合性」の第2段落（`@AfterChunkError` の問題）と「アップグレード時の確認ポイント」",
+      "reason": "`@AfterChunkError` だけを持つクラスが登録されない問題は、この修正後も残る。業務上重要な注意点なのに、整合性の確認という見出しの下にあり、読み飛ばされやすい。読者が取るべき行動も書かれていない。",
+      "fix": "この段落を「アップグレード時の確認ポイント」の箇条書きに移す。「`@AfterChunkError` だけを持つクラスは、この修正後も `ChunkOrientedStepBuilder#listener(Object)` では登録されない」と書き、`@OnChunkError`（修正を含むバージョンの場合）か `ChunkListener#onChunkError` の実装に置き換えるよう1文で添える。"
+    },
+    {
+      "severity": "should",
+      "location": "「issue 本文と diff の整合性」の見出しと第1文「issue 本文の修正案と diff の定数は、改行位置を除いて同じで…」",
+      "reason": "改行位置の一致は要約を作る側の確認結果であり、読者の業務判断には役立たない。",
+      "fix": "`@AfterChunkError` の段落を移したうえで、この見出しと第1文を削除する。残すなら「修正内容」の末尾に「issue で提案された修正案がそのまま採用されています」と1文だけ書く。"
+    },
+    {
+      "severity": "should",
+      "location": "「原因」の番号付きリスト、PlantUML 図、「修正前の、チャンク関連アノテーションの対応状況」の表",
+      "reason": "「定数がないため紐付かず、呼び出しがスキップされる」という同じ内容が、リスト、図、表で3回繰り返されている。読者は新しい情報があるのかと読み比べることになり、負担が大きい。",
+      "fix": "表は削除し、`AFTER_CHUNK_ERROR` が `ChunkContext` を引数に取る別メソッド用であることは直後の段落の文章だけで伝える。リストは「登録時に定数がなく紐付かない」「エラー時に呼び出しても何も実行されない」の2項目に縮め、クラス間の細かい流れは図に任せる。"
+    },
+    {
+      "severity": "should",
+      "location": "「バグの発生タイミング」の3項目にある「入力情報からは確認できません」「入力情報に記載がなく」",
+      "reason": "「入力情報」は要約を作る側の言葉で、読者には何を指すのか分からない。",
+      "fix": "「入力情報」を「issue と PR の diff」に置き換える。コミットの項目は「issue に記載がなく、特定できていません」と短くし、「リンクは掲載していません」は削る。"
+    },
+    {
+      "severity": "nit",
+      "location": "「原因」のリスト2番目「`StepListenerMetaData` の定数を反復処理し」と、図中の「定数を反復処理」",
+      "reason": "「反復処理」は直訳調で堅く、何をしているのかがすぐに伝わらない。",
+      "fix": "本文は「`StepListenerMetaData` の定数を1つずつ調べ」、図は「定数を順に調べる」に変える。"
+    }
+  ]
+}

@@ -1,0 +1,90 @@
+Issue #5513: Inaccurate documentation of remote chunking and remote partitioning samples regarding JMS headers
+Reference: Commit 980f8ccd7a43 (2026-09-10T12:48:12Z)
+URL: https://github.com/spring-projects/spring-batch/commit/980f8ccd7a4371108a890c1ee9204cdac7370b2e
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/scalability.adoc b/spring-batch-docs/modules/ROOT/pages/scalability.adoc
+index a29fc535e0..bd27328d5a 100644
+--- a/spring-batch-docs/modules/ROOT/pages/scalability.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/scalability.adoc
+@@ -602,7 +602,10 @@ public IntegrationFlow inboundFlow(ActiveMQConnectionFactory connectionFactory,
+     StepExecutionRequestHandler stepExecutionRequestHandler = new StepExecutionRequestHandler();
+     stepExecutionRequestHandler.setJobRepository(jobRepository);
+     stepExecutionRequestHandler.setStepLocator(stepLocator);
+-    return IntegrationFlow.from(Jms.messageDrivenChannelAdapter(connectionFactory).destination("requests"))
++    return IntegrationFlow
++        .from(Jms.messageDrivenChannelAdapter(connectionFactory)
++            .headerMapper(new DefaultJmsHeaderMapper("*"))
++            .destination("requests"))
+         .channel(requests())
+         .handle(stepExecutionRequestHandler, "handle")
+         .get();
+diff --git a/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc b/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
+index dc6d3fae9a..4632079408 100644
+--- a/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/spring-batch-integration/externalizing-execution.adoc
+@@ -12,6 +12,25 @@ provides dedicated support for:
+ * Remote Chunking
+ * Remote Partitioning
+ 
++[NOTE]
++====
++When using JMS as the transport for remote chunking or remote partitioning, make sure to
++configure the `DefaultJmsHeaderMapper` to map the headers Spring Batch relies on
++(`correlationId`, `sequenceNumber`, and `sequenceSize`) on any
++`Jms.messageDrivenChannelAdapter` used to receive replies. Spring Batch uses Spring
++Integration's generic `correlationId` message header to correlate replies coming back from
++workers. That header is mapped by `DefaultJmsHeaderMapper` like any other user-defined JMS
++property: on the inbound side, it is only copied back into the message headers if it matches
++the mapper's `propertyNames` allowlist, which, as of Spring Integration 7.0.6+, defaults to
++mapping only the `content_type` property. Without an explicit allowlist, the `correlationId`,
++`sequenceNumber` and `sequenceSize` headers are silently dropped on the way back in, and the
++reply aggregator can hang or fail with an `IllegalStateException: Null correlation not allowed`.
++
++You can map all JMS properties with `new DefaultJmsHeaderMapper("*")`, or, if that is too
++permissive for your security requirements, restrict the allowlist to just the headers
++Spring Batch needs: `new DefaultJmsHeaderMapper("correlationId", "sequenceNumber", "sequenceSize")`.
++====
++
+ [[remote-chunking]]
+ === Remote Chunking
+ 
+@@ -133,7 +152,9 @@ public QueueChannel replies() {
+ @Bean
+ public IntegrationFlow inboundFlow(ActiveMQConnectionFactory connectionFactory) {
+     return IntegrationFlow
+-            .from(Jms.messageDrivenChannelAdapter(connectionFactory).destination("replies"))
++            .from(Jms.messageDrivenChannelAdapter(connectionFactory)
++                    .headerMapper(new DefaultJmsHeaderMapper("*"))
++                    .destination("replies"))
+             .channel(replies())
+             .get();
+ }
+@@ -231,7 +252,9 @@ public DirectChannel requests() {
+ @Bean
+ public IntegrationFlow inboundFlow(ActiveMQConnectionFactory connectionFactory) {
+     return IntegrationFlow
+-            .from(Jms.messageDrivenChannelAdapter(connectionFactory).destination("requests"))
++            .from(Jms.messageDrivenChannelAdapter(connectionFactory)
++                    .headerMapper(new DefaultJmsHeaderMapper("*"))
++                    .destination("requests"))
+             .channel(requests())
+             .get();
+ }
+@@ -519,6 +542,7 @@ public IntegrationFlow inboundJmsStaging() {
+     return IntegrationFlow
+             .from(Jms.messageDrivenChannelAdapter(connectionFactory())
+                     .configureListenerContainer(c -> c.subscriptionDurable(false))
++                    .headerMapper(new DefaultJmsHeaderMapper("*"))
+                     .destination("stagingQueue"))
+             .channel(inboundStaging())
+             .get();
+@@ -550,6 +574,7 @@ public IntegrationFlow inboundJmsRequests() {
+     return IntegrationFlow
+             .from(Jms.messageDrivenChannelAdapter(connectionFactory())
+                     .configureListenerContainer(c -> c.subscriptionDurable(false))
++                    .headerMapper(new DefaultJmsHeaderMapper("*"))
+                     .destination("requestsQueue"))
+             .channel(inboundRequests())
+             .get();
+

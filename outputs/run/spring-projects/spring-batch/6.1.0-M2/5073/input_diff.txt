@@ -1,0 +1,264 @@
+Issue #5073: Add flushing support in RepositoryItemWriter
+Reference: Commit b1dad5184d23 (2026-09-11T23:08:23Z)
+URL: https://github.com/spring-projects/spring-batch/commit/b1dad5184d2357889c2b226544c06db3d753acbc
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/readers-and-writers/item-reader-writer-implementations.adoc b/spring-batch-docs/modules/ROOT/pages/readers-and-writers/item-reader-writer-implementations.adoc
+index 3a31e7d4c8..f34b580bd1 100644
+--- a/spring-batch-docs/modules/ROOT/pages/readers-and-writers/item-reader-writer-implementations.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/readers-and-writers/item-reader-writer-implementations.adoc
+@@ -215,6 +215,33 @@ The `RepositoryItemWriter` is an `ItemWriter` wrapper for a `CrudRepository` fro
+ Data. Spring Batch provides a `RepositoryItemWriterBuilder` to construct an instance of
+ the `RepositoryItemWriter`.
+ 
++By default, the writer calls `CrudRepository#saveAll(Iterable)` with the whole chunk.
++Another method can be selected with `setMethodName`. If the named method accepts a
++single item, it is invoked once per item in the chunk. If it accepts an `Iterable`
++instead (for example `JpaRepository#saveAllAndFlush(Iterable)`), it is invoked once with
++the whole chunk.
++
++If the underlying repository needs to be flushed after writing and does not expose a
++single method that both saves and flushes (unlike `saveAllAndFlush`), the `flush` method
++can be overridden in a subclass to perform the flush after the chunk has been written.
++The `repository` field is `protected` so that subclasses can access it directly:
++
++[source, java]
++----
++public class FlushingRepositoryItemWriter<T> extends RepositoryItemWriter<T> {
++
++	public FlushingRepositoryItemWriter(JpaRepository<T, ?> repository) {
++		super(repository);
++	}
++
++	@Override
++	protected void flush() {
++		((JpaRepository<T, ?>) this.repository).flush();
++	}
++
++}
++----
++
+ [[jdbcBatchItemWriter]]
+ === `JdbcBatchItemWriter`
+ The `JdbcBatchItemWriter` is an `ItemWriter` that uses the batching features from
+diff --git a/spring-batch-docs/modules/ROOT/pages/whatsnew.adoc b/spring-batch-docs/modules/ROOT/pages/whatsnew.adoc
+index 4bb7017aa9..705a9684cf 100644
+--- a/spring-batch-docs/modules/ROOT/pages/whatsnew.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/whatsnew.adoc
+@@ -9,6 +9,7 @@ Spring Batch 6.1 includes the following features and improvements:
+ * xref:whatsnew.adoc#collection-prefix-for-the-mongodb-job-repository[Collection prefix for the MongoDB job repository]
+ * xref:whatsnew.adoc#default-conversion-service-based-on-defaultformattingconversionservice[Default conversion service based on `DefaultFormattingConversionService`]
+ * xref:whatsnew.adoc#async-processing-apis-and-local-chunking-moved-to-core[Async processing APIs and local chunking moved to `spring-batch-core`]
++* xref:whatsnew.adoc#flushing-support-in-repositoryitemwriter[Flushing support in `RepositoryItemWriter`]
+ * xref:whatsnew.adoc#deprecations[Deprecations]
+ 
+ [[dependencies-upgrade]]
+@@ -107,6 +108,48 @@ import org.springframework.batch.core.step.item.AsyncItemWriter;
+ import org.springframework.batch.core.step.item.ChunkTaskExecutorItemWriter;
+ ----
+ 
++[[flushing-support-in-repositoryitemwriter]]
++== Flushing support in `RepositoryItemWriter`
++
++`RepositoryItemWriter` now supports flushing the underlying Spring Data repository after
++writing a chunk, in two ways:
++
++* If the repository exposes a single method that both saves and flushes items, such as
++`JpaRepository#saveAllAndFlush(Iterable)`, that method name can be set with
++`setMethodName`. `RepositoryItemWriter` now detects, once at initialization, whether the
++named method accepts an `Iterable` (in which case it is invoked once with the whole
++chunk) or a single item (in which case it is invoked once per item, as before):
++
++[source, java]
++----
++RepositoryItemWriter<Foo> writer = new RepositoryItemWriter<>(jpaRepository);
++writer.setMethodName("saveAllAndFlush");
++----
++
++* If saving and flushing are separate operations, the new `flush` method can be
++overridden in a subclass to flush the repository after the chunk has been written. The
++`repository` field is now `protected` so that subclasses can access it directly:
++
++[source, java]
++----
++public class FlushingRepositoryItemWriter<T> extends RepositoryItemWriter<T> {
++
++	public FlushingRepositoryItemWriter(JpaRepository<T, ?> repository) {
++		super(repository);
++	}
++
++	@Override
++	protected void flush() {
++		((JpaRepository<T, ?>) this.repository).flush();
++	}
++
++}
++----
++
++For more details, please refer to the
++xref:readers-and-writers/item-reader-writer-implementations.adoc#repositoryItemWriter[`RepositoryItemWriter`]
++section.
++
+ [[deprecations]]
+ == Deprecations
+ 
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/data/RepositoryItemWriter.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/data/RepositoryItemWriter.java
+index f8b183dab0..dfd59312a1 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/data/RepositoryItemWriter.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/data/RepositoryItemWriter.java
+@@ -16,6 +16,7 @@
+ package org.springframework.batch.infrastructure.item.data;
+ 
+ import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
+ 
+ import org.apache.commons.logging.Log;
+ import org.apache.commons.logging.LogFactory;
+@@ -56,6 +57,16 @@
+  * NOTE: The {@code RepositoryItemWriter} only stores Java Objects i.e. non primitives.
+  * </p>
+  *
++ * <p>
++ * If the underlying repository needs to be flushed after writing (for example
++ * {@code JpaRepository}), this can be achieved in one of two ways: if the repository
++ * exposes a single method that both saves and flushes items, such as
++ * {@code JpaRepository#saveAllAndFlush(Iterable)}, that method name can be set with
++ * {@link #setMethodName(java.lang.String)} and it will be invoked once with the whole
++ * chunk. Otherwise, if saving and flushing are separate operations, {@link #flush()} can
++ * be overridden in a subclass to perform the flush after the chunk has been written.
++ * </p>
++ *
+  * @author Michael Minella
+  * @author Mahmoud Ben Hassine
+  * @since 2.2
+@@ -64,10 +75,12 @@ public class RepositoryItemWriter<T> implements ItemWriter<T>, InitializingBean
+ 
+ 	protected static final Log logger = LogFactory.getLog(RepositoryItemWriter.class);
+ 
+-	private CrudRepository<T, ?> repository;
++	protected CrudRepository<T, ?> repository;
+ 
+ 	private @Nullable String methodName;
+ 
++	private boolean methodNameAcceptsIterable;
++
+ 	/**
+ 	 * Create a new {@link RepositoryItemWriter} instance with the provided repository.
+ 	 * @param repository the Spring Data repository to be used for persistence.
+@@ -79,12 +92,16 @@ public RepositoryItemWriter(CrudRepository<T, ?> repository) {
+ 	}
+ 
+ 	/**
+-	 * Specifies what method on the repository to call. This method must have the type of
+-	 * object passed to this writer as the <em>sole</em> argument.
++	 * Specifies what method on the repository to call. This method must either accept the
++	 * type of object passed to this writer as its <em>sole</em> argument, in which case
++	 * it is invoked once per item, or accept an {@link Iterable} as its <em>sole</em>
++	 * argument (for example {@code saveAll} or {@code saveAllAndFlush}), in which case it
++	 * is invoked once with the whole chunk.
+ 	 * @param methodName {@link String} containing the method name.
+ 	 */
+ 	public void setMethodName(String methodName) {
+ 		this.methodName = methodName;
++		this.methodNameAcceptsIterable = false;
+ 	}
+ 
+ 	/**
+@@ -108,9 +125,21 @@ public void setRepository(CrudRepository<T, ?> repository) {
+ 	public void write(Chunk<? extends T> chunk) throws Exception {
+ 		if (!chunk.isEmpty()) {
+ 			doWrite(chunk);
++			flush();
+ 		}
+ 	}
+ 
++	/**
++	 * Flush the repository if necessary. This method is a no-op by default, but can be
++	 * overridden by a subclass to flush the underlying repository when it exposes a
++	 * separate flush operation, rather than a single method that both saves and flushes
++	 * (such as {@code JpaRepository#saveAllAndFlush}, which can be used directly via
++	 * {@link #setMethodName}).
++	 * @since 6.1
++	 */
++	protected void flush() {
++	}
++
+ 	/**
+ 	 * Performs the actual write to the repository. This can be overridden by a subclass
+ 	 * if necessary.
+@@ -127,6 +156,13 @@ protected void doWrite(Chunk<? extends T> items) throws Exception {
+ 			return;
+ 		}
+ 
++		if (this.methodNameAcceptsIterable) {
++			MethodInvoker invoker = createMethodInvoker(repository, methodName);
++			invoker.setArguments(items.getItems());
++			doInvoke(invoker);
++			return;
++		}
++
+ 		MethodInvoker invoker = createMethodInvoker(repository, methodName);
+ 
+ 		for (T object : items) {
+@@ -135,6 +171,24 @@ protected void doWrite(Chunk<? extends T> items) throws Exception {
+ 		}
+ 	}
+ 
++	/**
++	 * Determine whether the given method on the repository accepts a single
++	 * {@link Iterable} argument, such as {@code saveAll} or {@code saveAllAndFlush}. Such
++	 * methods are invoked once with the whole chunk, instead of once per item.
++	 * @param methodName the name of the method to look up on the repository
++	 * @return {@code true} if the repository has a single-argument method with that name
++	 * whose parameter type is assignable from {@link Iterable}
++	 */
++	private boolean acceptsIterable(String methodName) {
++		for (Method method : this.repository.getClass().getMethods()) {
++			if (method.getName().equals(methodName) && method.getParameterCount() == 1
++					&& Iterable.class.isAssignableFrom(method.getParameterTypes()[0])) {
++				return true;
++			}
++		}
++		return false;
++	}
++
+ 	/**
+ 	 * Check mandatory properties - there must be a repository.
+ 	 */
+@@ -142,6 +196,7 @@ protected void doWrite(Chunk<? extends T> items) throws Exception {
+ 	public void afterPropertiesSet() throws Exception {
+ 		if (this.methodName != null) {
+ 			Assert.state(StringUtils.hasText(this.methodName), "methodName must not be empty.");
++			this.methodNameAcceptsIterable = acceptsIterable(this.methodName);
+ 		}
+ 		else {
+ 			logger.debug("No method name provided, CrudRepository.saveAll will be used.");
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/data/RepositoryItemWriterTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/data/RepositoryItemWriterTests.java
+index faa0cfd55c..5ed5353b99 100644
+--- a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/data/RepositoryItemWriterTests.java
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/data/RepositoryItemWriterTests.java
+@@ -30,6 +30,7 @@
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.verifyNoInteractions;
+ 
+@@ -82,4 +83,15 @@ void testWriteItemsWithDefaultMethodName() throws Exception {
+ 		verify(repository).saveAll(items);
+ 	}
+ 
++	@Test
++	void testWriteItemsWithIterableAcceptingMethodName() throws Exception {
++		Chunk<String> items = Chunk.of("foo", "bar");
++
++		writer.setMethodName("saveAll");
++		writer.afterPropertiesSet();
++		writer.write(items);
++
++		verify(repository, times(1)).saveAll(items.getItems());
++	}
++
+ }
+

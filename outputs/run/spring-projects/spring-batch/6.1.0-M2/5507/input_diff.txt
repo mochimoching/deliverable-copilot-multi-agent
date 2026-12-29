@@ -1,0 +1,978 @@
+Issue #5507: TransientTransactionError in MongoSequenceIncrementer during parallel job executions
+Reference: PR #5031 (2026-09-10T08:57:02Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5031
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchRegistrar.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchRegistrar.java
+index c244586940..57606e54f0 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchRegistrar.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/BatchRegistrar.java
+@@ -42,6 +42,7 @@
+  * Batch in a declarative way through {@link EnableBatchProcessing}.
+  *
+  * @author Mahmoud Ben Hassine
++ * @author Myeongha Shin
+  * @since 5.0
+  * @see EnableBatchProcessing
+  */
+@@ -185,6 +186,11 @@ private void registerMongoJobRepository(BeanDefinitionRegistry registry,
+ 			beanDefinitionBuilder.addPropertyValue("isolationLevelForCreateEnum", isolationLevelForCreate);
+ 		}
+ 
++		String collectionPrefix = mongoJobRepositoryAnnotation.collectionPrefix();
++		if (collectionPrefix != null) {
++			beanDefinitionBuilder.addPropertyValue("collectionPrefix", collectionPrefix);
++		}
++
+ 		String jobKeyGeneratorRef = mongoJobRepositoryAnnotation.jobKeyGeneratorRef();
+ 		if (registry.containsBeanDefinition(jobKeyGeneratorRef)) {
+ 			beanDefinitionBuilder.addPropertyReference("jobKeyGenerator", jobKeyGeneratorRef);
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/EnableMongoJobRepository.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/EnableMongoJobRepository.java
+index 922bca0192..488f83b23c 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/EnableMongoJobRepository.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/annotation/EnableMongoJobRepository.java
+@@ -15,6 +15,7 @@
+  */
+ package org.springframework.batch.core.configuration.annotation;
+ 
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.context.annotation.Configuration;
+ import org.springframework.data.mongodb.MongoTransactionManager;
+ import org.springframework.data.mongodb.core.MongoOperations;
+@@ -98,4 +99,11 @@
+ 	 */
+ 	String stepExecutionIncrementerRef() default "stepExecutionIncrementer";
+ 
++	/**
++	 * Set the prefix for MongoDB collection names. Defaults to
++	 * {@link AbstractMongoBatchMetadataDao#DEFAULT_COLLECTION_PREFIX}.
++	 * @return the collection prefix to use
++	 */
++	String collectionPrefix() default AbstractMongoBatchMetadataDao.DEFAULT_COLLECTION_PREFIX;
++
+ }
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/support/MongoDefaultBatchConfiguration.java b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/support/MongoDefaultBatchConfiguration.java
+index 1f28cd73eb..d7bed88b0b 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/support/MongoDefaultBatchConfiguration.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/configuration/support/MongoDefaultBatchConfiguration.java
+@@ -21,6 +21,7 @@
+ import org.springframework.batch.core.job.JobKeyGenerator;
+ import org.springframework.batch.core.launch.JobOperator;
+ import org.springframework.batch.core.repository.JobRepository;
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.batch.core.repository.dao.mongodb.MongoSequenceIncrementer;
+ import org.springframework.batch.core.repository.support.MongoJobRepositoryFactoryBean;
+ import org.springframework.context.annotation.Bean;
+@@ -73,6 +74,7 @@ public JobRepository jobRepository() throws BatchConfigurationException {
+ 		try {
+ 			jobRepositoryFactoryBean.setMongoOperations(getMongoOperations());
+ 			jobRepositoryFactoryBean.setTransactionManager(getTransactionManager());
++			jobRepositoryFactoryBean.setCollectionPrefix(getCollectionPrefix());
+ 			jobRepositoryFactoryBean.setIsolationLevelForCreateEnum(getIsolationLevelForCreate());
+ 			jobRepositoryFactoryBean.setValidateTransactionState(getValidateTransactionState());
+ 			jobRepositoryFactoryBean.setJobKeyGenerator(getJobKeyGenerator());
+@@ -153,13 +155,23 @@ protected JobKeyGenerator getJobKeyGenerator() {
+ 		return new DefaultJobKeyGenerator();
+ 	}
+ 
++	/**
++	 * Return the prefix of Batch meta-data collections. Defaults to
++	 * {@link AbstractMongoBatchMetadataDao#DEFAULT_COLLECTION_PREFIX}.
++	 * @return the prefix of meta-data collections
++	 * @since 6.1
++	 */
++	protected String getCollectionPrefix() {
++		return AbstractMongoBatchMetadataDao.DEFAULT_COLLECTION_PREFIX;
++	}
++
+ 	/**
+ 	 * Return the incrementer to be used to generate ids for new job instances.
+ 	 * @return the incrementer to be used to generate ids for new job instances
+ 	 * @since 6.0
+ 	 */
+ 	protected DataFieldMaxValueIncrementer getJobInstanceIncrementer() {
+-		return new MongoSequenceIncrementer(getMongoOperations(), "BATCH_JOB_INSTANCE_SEQ");
++		return new MongoSequenceIncrementer(getMongoOperations(), "JOB_INSTANCE_SEQ", getCollectionPrefix());
+ 	}
+ 
+ 	/**
+@@ -168,7 +180,7 @@ protected DataFieldMaxValueIncrementer getJobInstanceIncrementer() {
+ 	 * @since 6.0
+ 	 */
+ 	protected DataFieldMaxValueIncrementer getJobExecutionIncrementer() {
+-		return new MongoSequenceIncrementer(getMongoOperations(), "BATCH_JOB_EXECUTION_SEQ");
++		return new MongoSequenceIncrementer(getMongoOperations(), "JOB_EXECUTION_SEQ", getCollectionPrefix());
+ 	}
+ 
+ 	/**
+@@ -177,7 +189,7 @@ protected DataFieldMaxValueIncrementer getJobExecutionIncrementer() {
+ 	 * @since 6.0
+ 	 */
+ 	protected DataFieldMaxValueIncrementer getStepExecutionIncrementer() {
+-		return new MongoSequenceIncrementer(getMongoOperations(), "BATCH_STEP_EXECUTION_SEQ");
++		return new MongoSequenceIncrementer(getMongoOperations(), "STEP_EXECUTION_SEQ", getCollectionPrefix());
+ 	}
+ 
+ }
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/AbstractMongoBatchMetadataDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/AbstractMongoBatchMetadataDao.java
+new file mode 100644
+index 0000000000..34e543463f
+--- /dev/null
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/AbstractMongoBatchMetadataDao.java
+@@ -0,0 +1,52 @@
++/*
++ * Copyright 2026 the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.springframework.batch.core.repository.dao;
++
++import org.springframework.util.Assert;
++
++/**
++ * Encapsulates common functionality needed by MongoDB batch metadata DAOs - handles
++ * collection prefixes.
++ *
++ * @author Myeongha Shin
++ * @since 6.1
++ */
++public abstract class AbstractMongoBatchMetadataDao {
++
++	/**
++	 * Default value for the collection prefix property.
++	 */
++	public static final String DEFAULT_COLLECTION_PREFIX = "BATCH_";
++
++	private String collectionPrefix = DEFAULT_COLLECTION_PREFIX;
++
++	protected String getCollectionPrefix() {
++		return this.collectionPrefix;
++	}
++
++	/**
++	 * Public setter for the collection prefix property. This will be prefixed to all the
++	 * collection names before queries are executed. Defaults to
++	 * {@link #DEFAULT_COLLECTION_PREFIX}.
++	 * @param collectionPrefix the collection prefix to set
++	 */
++	public void setCollectionPrefix(String collectionPrefix) {
++		Assert.notNull(collectionPrefix, "Collection prefix must not be null.");
++		this.collectionPrefix = collectionPrefix;
++	}
++
++}
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoExecutionContextDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoExecutionContextDao.java
+index 70b2c95b78..99cf9718d7 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoExecutionContextDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoExecutionContextDao.java
+@@ -20,29 +20,50 @@
+ 
+ import org.springframework.batch.core.job.JobExecution;
+ import org.springframework.batch.core.step.StepExecution;
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.batch.core.repository.dao.ExecutionContextDao;
+ import org.springframework.batch.infrastructure.item.ExecutionContext;
+ import org.springframework.data.mongodb.core.MongoOperations;
+ import org.springframework.data.mongodb.core.query.Query;
+ import org.springframework.data.mongodb.core.query.Update;
++import org.springframework.util.Assert;
+ 
+ import static org.springframework.data.mongodb.core.query.Criteria.where;
+ import static org.springframework.data.mongodb.core.query.Query.query;
+ 
+ /**
+  * @author Mahmoud Ben Hassine
++ * @author Myeongha Shin
+  * @since 5.2.0
+  */
+-public class MongoExecutionContextDao implements ExecutionContextDao {
++public class MongoExecutionContextDao extends AbstractMongoBatchMetadataDao implements ExecutionContextDao {
+ 
+-	private static final String STEP_EXECUTIONS_COLLECTION_NAME = "BATCH_STEP_EXECUTION";
++	private static final String STEP_EXECUTIONS_COLLECTION_NAME = "STEP_EXECUTION";
+ 
+-	private static final String JOB_EXECUTIONS_COLLECTION_NAME = "BATCH_JOB_EXECUTION";
++	private static final String JOB_EXECUTIONS_COLLECTION_NAME = "JOB_EXECUTION";
+ 
+ 	private final MongoOperations mongoOperations;
+ 
++	private String stepExecutionCollectionName;
++
++	private String jobExecutionCollectionName;
++
+ 	public MongoExecutionContextDao(MongoOperations mongoOperations) {
++		Assert.notNull(mongoOperations, "mongoOperations must not be null.");
+ 		this.mongoOperations = mongoOperations;
++		setCollectionPrefix(getCollectionPrefix());
++	}
++
++	public MongoExecutionContextDao(MongoOperations mongoOperations, String collectionPrefix) {
++		this(mongoOperations);
++		setCollectionPrefix(collectionPrefix);
++	}
++
++	@Override
++	public void setCollectionPrefix(String collectionPrefix) {
++		super.setCollectionPrefix(collectionPrefix);
++		this.stepExecutionCollectionName = getCollectionPrefix() + STEP_EXECUTIONS_COLLECTION_NAME;
++		this.jobExecutionCollectionName = getCollectionPrefix() + JOB_EXECUTIONS_COLLECTION_NAME;
+ 	}
+ 
+ 	@Override
+@@ -50,7 +71,7 @@ public ExecutionContext getExecutionContext(JobExecution jobExecution) {
+ 		Query query = query(where("jobExecutionId").is(jobExecution.getId()));
+ 		org.springframework.batch.core.repository.persistence.JobExecution execution = this.mongoOperations.findOne(
+ 				query, org.springframework.batch.core.repository.persistence.JobExecution.class,
+-				JOB_EXECUTIONS_COLLECTION_NAME);
++				jobExecutionCollectionName);
+ 		if (execution == null) {
+ 			return new ExecutionContext();
+ 		}
+@@ -62,7 +83,7 @@ public ExecutionContext getExecutionContext(StepExecution stepExecution) {
+ 		Query query = query(where("stepExecutionId").is(stepExecution.getId()));
+ 		org.springframework.batch.core.repository.persistence.StepExecution execution = this.mongoOperations.findOne(
+ 				query, org.springframework.batch.core.repository.persistence.StepExecution.class,
+-				STEP_EXECUTIONS_COLLECTION_NAME);
++				stepExecutionCollectionName);
+ 		if (execution == null) {
+ 			return new ExecutionContext();
+ 		}
+@@ -78,8 +99,7 @@ public void saveExecutionContext(JobExecution jobExecution) {
+ 				new org.springframework.batch.core.repository.persistence.ExecutionContext(executionContext.toMap(),
+ 						executionContext.isDirty()));
+ 		this.mongoOperations.updateFirst(query, update,
+-				org.springframework.batch.core.repository.persistence.JobExecution.class,
+-				JOB_EXECUTIONS_COLLECTION_NAME);
++				org.springframework.batch.core.repository.persistence.JobExecution.class, jobExecutionCollectionName);
+ 	}
+ 
+ 	@Override
+@@ -91,8 +111,7 @@ public void saveExecutionContext(StepExecution stepExecution) {
+ 				new org.springframework.batch.core.repository.persistence.ExecutionContext(executionContext.toMap(),
+ 						executionContext.isDirty()));
+ 		this.mongoOperations.updateFirst(query, update,
+-				org.springframework.batch.core.repository.persistence.StepExecution.class,
+-				STEP_EXECUTIONS_COLLECTION_NAME);
++				org.springframework.batch.core.repository.persistence.StepExecution.class, stepExecutionCollectionName);
+ 
+ 	}
+ 
+@@ -119,7 +138,7 @@ public void deleteExecutionContext(JobExecution jobExecution) {
+ 		org.springframework.batch.core.repository.persistence.ExecutionContext executionContext = new org.springframework.batch.core.repository.persistence.ExecutionContext(
+ 				Collections.emptyMap(), false);
+ 		Update executionContextRemovalUpdate = new Update().set("executionContext", executionContext);
+-		this.mongoOperations.updateFirst(query, executionContextRemovalUpdate, JOB_EXECUTIONS_COLLECTION_NAME);
++		this.mongoOperations.updateFirst(query, executionContextRemovalUpdate, this.jobExecutionCollectionName);
+ 	}
+ 
+ 	@Override
+@@ -128,7 +147,7 @@ public void deleteExecutionContext(StepExecution stepExecution) {
+ 		org.springframework.batch.core.repository.persistence.ExecutionContext executionContext = new org.springframework.batch.core.repository.persistence.ExecutionContext(
+ 				Collections.emptyMap(), false);
+ 		Update executionContextRemovalUpdate = new Update().set("executionContext", executionContext);
+-		this.mongoOperations.updateFirst(query, executionContextRemovalUpdate, STEP_EXECUTIONS_COLLECTION_NAME);
++		this.mongoOperations.updateFirst(query, executionContextRemovalUpdate, this.stepExecutionCollectionName);
+ 	}
+ 
+ }
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobExecutionDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobExecutionDao.java
+index e0630659ab..b6e7d50ab3 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobExecutionDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobExecutionDao.java
+@@ -28,6 +28,7 @@
+ import org.springframework.batch.core.job.JobExecution;
+ import org.springframework.batch.core.job.JobInstance;
+ import org.springframework.batch.core.job.parameters.JobParameters;
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.batch.core.repository.dao.JobExecutionDao;
+ import org.springframework.batch.core.repository.persistence.JobParameter;
+ import org.springframework.batch.core.repository.persistence.converter.JobExecutionConverter;
+@@ -37,6 +38,7 @@
+ import org.springframework.data.mongodb.core.query.Update;
+ import org.springframework.jdbc.support.incrementer.DataFieldMaxValueIncrementer;
+ import org.springframework.util.CollectionUtils;
++import org.springframework.util.Assert;
+ 
+ import static org.springframework.data.mongodb.core.query.Criteria.where;
+ import static org.springframework.data.mongodb.core.query.Query.query;
+@@ -44,28 +46,40 @@
+ /**
+  * @author Mahmoud Ben Hassine
+  * @author Yanming Zhou
++ * @author Myeongha Shin
+  * @since 5.2.0
+  */
+-public class MongoJobExecutionDao implements JobExecutionDao {
++public class MongoJobExecutionDao extends AbstractMongoBatchMetadataDao implements JobExecutionDao {
+ 
+-	private static final String JOB_EXECUTIONS_COLLECTION_NAME = "BATCH_JOB_EXECUTION";
++	private static final String JOB_EXECUTIONS_COLLECTION_NAME = "JOB_EXECUTION";
+ 
+-	private static final String JOB_EXECUTIONS_SEQUENCE_NAME = "BATCH_JOB_EXECUTION_SEQ";
++	private static final String JOB_EXECUTIONS_SEQUENCE_NAME = "JOB_EXECUTION_SEQ";
+ 
+ 	private final MongoOperations mongoOperations;
+ 
++	private String jobExecutionsCollectionName;
++
+ 	private final JobExecutionConverter jobExecutionConverter = new JobExecutionConverter();
+ 
+ 	private DataFieldMaxValueIncrementer jobExecutionIncrementer;
+ 
+ 	private MongoJobInstanceDao jobInstanceDao;
+ 
++	private boolean useDefaultJobExecutionIncrementer = true;
++
+ 	public MongoJobExecutionDao(MongoOperations mongoOperations) {
++		Assert.notNull(mongoOperations, "mongoOperations must not be null.");
+ 		this.mongoOperations = mongoOperations;
+-		this.jobExecutionIncrementer = new MongoSequenceIncrementer(mongoOperations, JOB_EXECUTIONS_SEQUENCE_NAME);
++		setCollectionPrefix(getCollectionPrefix());
++	}
++
++	public MongoJobExecutionDao(MongoOperations mongoOperations, String collectionPrefix) {
++		this(mongoOperations);
++		setCollectionPrefix(collectionPrefix);
+ 	}
+ 
+ 	public void setJobExecutionIncrementer(DataFieldMaxValueIncrementer jobExecutionIncrementer) {
++		this.useDefaultJobExecutionIncrementer = false;
+ 		this.jobExecutionIncrementer = jobExecutionIncrementer;
+ 	}
+ 
+@@ -73,13 +87,23 @@ public void setJobInstanceDao(MongoJobInstanceDao jobInstanceDao) {
+ 		this.jobInstanceDao = jobInstanceDao;
+ 	}
+ 
++	@Override
++	public void setCollectionPrefix(String collectionPrefix) {
++		super.setCollectionPrefix(collectionPrefix);
++		this.jobExecutionsCollectionName = getCollectionPrefix() + JOB_EXECUTIONS_COLLECTION_NAME;
++		if (this.useDefaultJobExecutionIncrementer) {
++			this.jobExecutionIncrementer = new MongoSequenceIncrementer(this.mongoOperations,
++					JOB_EXECUTIONS_SEQUENCE_NAME, getCollectionPrefix());
++		}
++	}
++
+ 	public JobExecution createJobExecution(JobInstance jobInstance, JobParameters jobParameters) {
+ 		long id = jobExecutionIncrementer.nextLongValue();
+ 		JobExecution jobExecution = new JobExecution(id, jobInstance, jobParameters);
+ 
+ 		org.springframework.batch.core.repository.persistence.JobExecution jobExecutionToSave = this.jobExecutionConverter
+ 			.fromJobExecution(jobExecution);
+-		this.mongoOperations.insert(jobExecutionToSave, JOB_EXECUTIONS_COLLECTION_NAME);
++		this.mongoOperations.insert(jobExecutionToSave, jobExecutionsCollectionName);
+ 
+ 		return jobExecution;
+ 	}
+@@ -89,7 +113,7 @@ public void updateJobExecution(JobExecution jobExecution) {
+ 		Query query = query(where("jobExecutionId").is(jobExecution.getId()));
+ 		org.springframework.batch.core.repository.persistence.JobExecution jobExecutionToUpdate = this.jobExecutionConverter
+ 			.fromJobExecution(jobExecution);
+-		this.mongoOperations.findAndReplace(query, jobExecutionToUpdate, JOB_EXECUTIONS_COLLECTION_NAME);
++		this.mongoOperations.findAndReplace(query, jobExecutionToUpdate, jobExecutionsCollectionName);
+ 	}
+ 
+ 	@Override
+@@ -98,7 +122,7 @@ public List<JobExecution> findJobExecutions(JobInstance jobInstance) {
+ 			.with(Sort.by(Sort.Direction.DESC, "jobExecutionId"));
+ 		List<org.springframework.batch.core.repository.persistence.JobExecution> jobExecutions = this.mongoOperations
+ 			.find(query, org.springframework.batch.core.repository.persistence.JobExecution.class,
+-					JOB_EXECUTIONS_COLLECTION_NAME);
++					jobExecutionsCollectionName);
+ 		return jobExecutions.stream().map(jobExecution -> convert(jobExecution, jobInstance)).toList();
+ 	}
+ 
+@@ -108,8 +132,7 @@ public JobExecution getLastJobExecution(JobInstance jobInstance) {
+ 		Sort.Order sortOrder = Sort.Order.desc("jobExecutionId");
+ 		org.springframework.batch.core.repository.persistence.JobExecution jobExecution = this.mongoOperations.findOne(
+ 				query.with(Sort.by(sortOrder)),
+-				org.springframework.batch.core.repository.persistence.JobExecution.class,
+-				JOB_EXECUTIONS_COLLECTION_NAME);
++				org.springframework.batch.core.repository.persistence.JobExecution.class, jobExecutionsCollectionName);
+ 		return jobExecution != null ? convert(jobExecution, jobInstance) : null;
+ 	}
+ 
+@@ -122,7 +145,7 @@ public Set<JobExecution> findRunningJobExecutions(String jobName) {
+ 					where("jobInstanceId").is(jobInstance.getId()).and("status").in("STARTING", "STARTED", "STOPPING"));
+ 			this.mongoOperations
+ 				.find(query, org.springframework.batch.core.repository.persistence.JobExecution.class,
+-						JOB_EXECUTIONS_COLLECTION_NAME)
++						jobExecutionsCollectionName)
+ 				.stream()
+ 				.map(jobExecution -> convert(jobExecution, jobInstance))
+ 				.forEach(runningJobExecutions::add);
+@@ -135,7 +158,7 @@ public JobExecution getJobExecution(long executionId) {
+ 		Query jobExecutionQuery = query(where("jobExecutionId").is(executionId));
+ 		org.springframework.batch.core.repository.persistence.JobExecution jobExecution = this.mongoOperations.findOne(
+ 				jobExecutionQuery, org.springframework.batch.core.repository.persistence.JobExecution.class,
+-				JOB_EXECUTIONS_COLLECTION_NAME);
++				jobExecutionsCollectionName);
+ 		if (jobExecution == null) {
+ 			return null;
+ 		}
+@@ -158,7 +181,7 @@ public void synchronizeStatus(JobExecution jobExecution) {
+ 	@Override
+ 	public void deleteJobExecution(JobExecution jobExecution) {
+ 		this.mongoOperations.remove(query(where("jobExecutionId").is(jobExecution.getId())),
+-				JOB_EXECUTIONS_COLLECTION_NAME);
++				this.jobExecutionsCollectionName);
+ 
+ 	}
+ 
+@@ -166,7 +189,7 @@ public void deleteJobExecution(JobExecution jobExecution) {
+ 	public void deleteJobExecutionParameters(JobExecution jobExecution) {
+ 		Query query = new Query(where("jobExecutionId").is(jobExecution.getId()));
+ 		Update jobParametersRemovalUpdate = new Update().set("jobParameters", Collections.emptyList());
+-		this.mongoOperations.updateFirst(query, jobParametersRemovalUpdate, JOB_EXECUTIONS_COLLECTION_NAME);
++		this.mongoOperations.updateFirst(query, jobParametersRemovalUpdate, this.jobExecutionsCollectionName);
+ 	}
+ 
+ 	private JobExecution convert(org.springframework.batch.core.repository.persistence.JobExecution jobExecution,
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
+index 760bdbba55..2f132948c8 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoJobInstanceDao.java
+@@ -24,6 +24,7 @@
+ import org.springframework.batch.core.job.JobKeyGenerator;
+ import org.springframework.batch.core.job.parameters.JobParameters;
+ import org.springframework.batch.core.launch.NoSuchJobException;
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.batch.core.repository.dao.JobInstanceDao;
+ import org.springframework.batch.core.repository.persistence.converter.JobInstanceConverter;
+ import org.springframework.data.domain.Sort;
+@@ -38,26 +39,36 @@
+ /**
+  * @author Mahmoud Ben Hassine
+  * @author Yanming Zhou
++ * @author Myeongha Shin
+  * @since 5.2.0
+  */
+-public class MongoJobInstanceDao implements JobInstanceDao {
++public class MongoJobInstanceDao extends AbstractMongoBatchMetadataDao implements JobInstanceDao {
+ 
+-	private static final String COLLECTION_NAME = "BATCH_JOB_INSTANCE";
++	private static final String COLLECTION_NAME = "JOB_INSTANCE";
+ 
+-	private static final String SEQUENCE_NAME = "BATCH_JOB_INSTANCE_SEQ";
++	private static final String SEQUENCE_NAME = "JOB_INSTANCE_SEQ";
+ 
+ 	private final MongoOperations mongoOperations;
+ 
++	private String collectionName;
++
+ 	private DataFieldMaxValueIncrementer jobInstanceIncrementer;
+ 
+ 	private JobKeyGenerator jobKeyGenerator = new DefaultJobKeyGenerator();
+ 
+ 	private final JobInstanceConverter jobInstanceConverter = new JobInstanceConverter();
+ 
++	private boolean useDefaultJobInstanceIncrementer = true;
++
+ 	public MongoJobInstanceDao(MongoOperations mongoOperations) {
+ 		Assert.notNull(mongoOperations, "mongoOperations must not be null.");
+ 		this.mongoOperations = mongoOperations;
+-		this.jobInstanceIncrementer = new MongoSequenceIncrementer(mongoOperations, SEQUENCE_NAME);
++		setCollectionPrefix(getCollectionPrefix());
++	}
++
++	public MongoJobInstanceDao(MongoOperations mongoOperations, String collectionPrefix) {
++		this(mongoOperations);
++		setCollectionPrefix(collectionPrefix);
+ 	}
+ 
+ 	public void setJobKeyGenerator(JobKeyGenerator jobKeyGenerator) {
+@@ -65,9 +76,20 @@ public void setJobKeyGenerator(JobKeyGenerator jobKeyGenerator) {
+ 	}
+ 
+ 	public void setJobInstanceIncrementer(DataFieldMaxValueIncrementer jobInstanceIncrementer) {
++		this.useDefaultJobInstanceIncrementer = false;
+ 		this.jobInstanceIncrementer = jobInstanceIncrementer;
+ 	}
+ 
++	@Override
++	public void setCollectionPrefix(String collectionPrefix) {
++		super.setCollectionPrefix(collectionPrefix);
++		this.collectionName = getCollectionPrefix() + COLLECTION_NAME;
++		if (this.useDefaultJobInstanceIncrementer) {
++			this.jobInstanceIncrementer = new MongoSequenceIncrementer(this.mongoOperations, SEQUENCE_NAME,
++					getCollectionPrefix());
++		}
++	}
++
+ 	@Override
+ 	public JobInstance createJobInstance(String jobName, JobParameters jobParameters) {
+ 		Assert.notNull(jobName, "Job name must not be null.");
+@@ -81,7 +103,7 @@ public JobInstance createJobInstance(String jobName, JobParameters jobParameters
+ 		jobInstanceToSave.setJobKey(key);
+ 		long instanceId = jobInstanceIncrementer.nextLongValue();
+ 		jobInstanceToSave.setJobInstanceId(instanceId);
+-		this.mongoOperations.insert(jobInstanceToSave, COLLECTION_NAME);
++		this.mongoOperations.insert(jobInstanceToSave, this.collectionName);
+ 
+ 		JobInstance jobInstance = new JobInstance(instanceId, jobName);
+ 		jobInstance.incrementVersion(); // TODO is this needed?
+@@ -92,16 +114,16 @@ public JobInstance createJobInstance(String jobName, JobParameters jobParameters
+ 	public JobInstance getJobInstance(String jobName, JobParameters jobParameters) {
+ 		String key = this.jobKeyGenerator.generateKey(jobParameters);
+ 		Query query = query(where("jobName").is(jobName).and("jobKey").is(key));
+-		org.springframework.batch.core.repository.persistence.JobInstance jobInstance = this.mongoOperations
+-			.findOne(query, org.springframework.batch.core.repository.persistence.JobInstance.class, COLLECTION_NAME);
++		org.springframework.batch.core.repository.persistence.JobInstance jobInstance = this.mongoOperations.findOne(
++				query, org.springframework.batch.core.repository.persistence.JobInstance.class, this.collectionName);
+ 		return jobInstance != null ? this.jobInstanceConverter.toJobInstance(jobInstance) : null;
+ 	}
+ 
+ 	@Override
+ 	public JobInstance getJobInstance(long instanceId) {
+ 		Query query = query(where("jobInstanceId").is(instanceId));
+-		org.springframework.batch.core.repository.persistence.JobInstance jobInstance = this.mongoOperations
+-			.findOne(query, org.springframework.batch.core.repository.persistence.JobInstance.class, COLLECTION_NAME);
++		org.springframework.batch.core.repository.persistence.JobInstance jobInstance = this.mongoOperations.findOne(
++				query, org.springframework.batch.core.repository.persistence.JobInstance.class, this.collectionName);
+ 		return jobInstance != null ? this.jobInstanceConverter.toJobInstance(jobInstance) : null;
+ 	}
+ 
+@@ -116,7 +138,7 @@ public List<JobInstance> getJobInstances(String jobName, int start, int count) {
+ 		Sort.Order sortOrder = Sort.Order.desc("jobInstanceId");
+ 		List<org.springframework.batch.core.repository.persistence.JobInstance> jobInstances = this.mongoOperations
+ 			.find(query.with(Sort.by(sortOrder)),
+-					org.springframework.batch.core.repository.persistence.JobInstance.class, COLLECTION_NAME)
++					org.springframework.batch.core.repository.persistence.JobInstance.class, this.collectionName)
+ 			.stream()
+ 			.toList();
+ 		if (jobInstances.size() <= start) {
+@@ -139,7 +161,7 @@ public List<JobInstance> getJobInstances(String jobName, int start, int count) {
+ 	public List<JobInstance> getJobInstances(String jobName) {
+ 		Query query = query(where("jobName").is(jobName));
+ 		return this.mongoOperations
+-			.find(query, org.springframework.batch.core.repository.persistence.JobInstance.class, COLLECTION_NAME)
++			.find(query, org.springframework.batch.core.repository.persistence.JobInstance.class, this.collectionName)
+ 			.stream()
+ 			.map(this.jobInstanceConverter::toJobInstance)
+ 			.toList();
+@@ -149,7 +171,7 @@ public List<JobInstance> getJobInstances(String jobName) {
+ 	public List<Long> getJobInstanceIds(String jobName) {
+ 		Query query = query(where("jobName").is(jobName));
+ 		return this.mongoOperations
+-			.find(query, org.springframework.batch.core.repository.persistence.JobInstance.class, COLLECTION_NAME)
++			.find(query, org.springframework.batch.core.repository.persistence.JobInstance.class, this.collectionName)
+ 			.stream()
+ 			.map(org.springframework.batch.core.repository.persistence.JobInstance::getJobInstanceId)
+ 			.toList();
+@@ -158,7 +180,7 @@ public List<Long> getJobInstanceIds(String jobName) {
+ 	public List<JobInstance> findJobInstancesByName(String jobName) {
+ 		Query query = query(where("jobName").is(jobName));
+ 		return this.mongoOperations
+-			.find(query, org.springframework.batch.core.repository.persistence.JobInstance.class, COLLECTION_NAME)
++			.find(query, org.springframework.batch.core.repository.persistence.JobInstance.class, this.collectionName)
+ 			.stream()
+ 			.map(this.jobInstanceConverter::toJobInstance)
+ 			.toList();
+@@ -170,14 +192,14 @@ public JobInstance getLastJobInstance(String jobName) {
+ 		Sort.Order sortOrder = Sort.Order.desc("jobInstanceId");
+ 		org.springframework.batch.core.repository.persistence.JobInstance jobInstance = this.mongoOperations.findOne(
+ 				query.with(Sort.by(sortOrder)), org.springframework.batch.core.repository.persistence.JobInstance.class,
+-				COLLECTION_NAME);
++				this.collectionName);
+ 		return jobInstance != null ? this.jobInstanceConverter.toJobInstance(jobInstance) : null;
+ 	}
+ 
+ 	@Override
+ 	public List<String> getJobNames() {
+ 		return this.mongoOperations
+-			.findAll(org.springframework.batch.core.repository.persistence.JobInstance.class, COLLECTION_NAME)
++			.findAll(org.springframework.batch.core.repository.persistence.JobInstance.class, this.collectionName)
+ 			.stream()
+ 			.map(org.springframework.batch.core.repository.persistence.JobInstance::getJobName)
+ 			.toList();
+@@ -200,12 +222,12 @@ public long getJobInstanceCount(String jobName) throws NoSuchJobException {
+ 			throw new NoSuchJobException("Job not found " + jobName);
+ 		}
+ 		Query query = query(where("jobName").is(jobName));
+-		return this.mongoOperations.count(query, COLLECTION_NAME);
++		return this.mongoOperations.count(query, this.collectionName);
+ 	}
+ 
+ 	@Override
+ 	public void deleteJobInstance(JobInstance jobInstance) {
+-		this.mongoOperations.remove(query(where("jobInstanceId").is(jobInstance.getId())), COLLECTION_NAME);
++		this.mongoOperations.remove(query(where("jobInstanceId").is(jobInstance.getId())), this.collectionName);
+ 	}
+ 
+ }
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoSequenceIncrementer.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoSequenceIncrementer.java
+index 2c2fc357ea..e99c75463c 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoSequenceIncrementer.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoSequenceIncrementer.java
+@@ -24,8 +24,10 @@
+ import org.springframework.core.retry.RetryTemplate;
+ import org.springframework.dao.DataAccessException;
+ import org.springframework.dao.DataIntegrityViolationException;
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.data.mongodb.core.MongoOperations;
+ import org.springframework.jdbc.support.incrementer.DataFieldMaxValueIncrementer;
++import org.springframework.util.Assert;
+ 
+ // Based on https://www.mongodb.com/blog/post/generating-globally-unique-identifiers-for-use-with-mongodb
+ // Section: Use a single counter document to generate unique identifiers one at a time
+@@ -38,6 +40,8 @@
+  */
+ public class MongoSequenceIncrementer implements DataFieldMaxValueIncrementer {
+ 
++	private static final String SEQUENCES_COLLECTION_NAME = "SEQUENCES";
++
+ 	/*
+ 	 * Retry template to handle errors when incrementing the sequence value
+ 	 * https://github.com/spring-projects/spring-batch/issues/4960
+@@ -54,16 +58,26 @@ public class MongoSequenceIncrementer implements DataFieldMaxValueIncrementer {
+ 
+ 	private final String sequenceName;
+ 
++	private final String sequencesCollectionName;
++
+ 	public MongoSequenceIncrementer(MongoOperations mongoTemplate, String sequenceName) {
++		this(mongoTemplate, sequenceName, AbstractMongoBatchMetadataDao.DEFAULT_COLLECTION_PREFIX);
++	}
++
++	public MongoSequenceIncrementer(MongoOperations mongoTemplate, String sequenceName, String collectionPrefix) {
++		Assert.notNull(mongoTemplate, "mongoTemplate must not be null.");
++		Assert.notNull(sequenceName, "sequenceName must not be null.");
++		Assert.notNull(collectionPrefix, "collectionPrefix must not be null.");
+ 		this.mongoTemplate = mongoTemplate;
+-		this.sequenceName = sequenceName;
++		this.sequencesCollectionName = collectionPrefix + SEQUENCES_COLLECTION_NAME;
++		this.sequenceName = collectionPrefix + sequenceName;
+ 	}
+ 
+ 	@Override
+ 	public long nextLongValue() throws DataAccessException {
+ 		try {
+ 			return retryTemplate
+-				.execute(() -> mongoTemplate.execute("BATCH_SEQUENCES", collection -> collection
++				.execute(() -> mongoTemplate.execute(sequencesCollectionName, collection -> collection
+ 					.findOneAndUpdate(new Document("_id", sequenceName), new Document("$inc", new Document("count", 1)),
+ 							new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER))
+ 					.getLong("count")));
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoStepExecutionDao.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoStepExecutionDao.java
+index d56ffcee0f..e0f375ba90 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoStepExecutionDao.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/dao/mongodb/MongoStepExecutionDao.java
+@@ -24,12 +24,14 @@
+ import org.springframework.batch.core.job.JobExecution;
+ import org.springframework.batch.core.job.JobInstance;
+ import org.springframework.batch.core.step.StepExecution;
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.batch.core.repository.dao.StepExecutionDao;
+ import org.springframework.batch.core.repository.persistence.converter.JobExecutionConverter;
+ import org.springframework.batch.core.repository.persistence.converter.StepExecutionConverter;
+ import org.springframework.data.mongodb.core.MongoOperations;
+ import org.springframework.data.mongodb.core.query.Query;
+ import org.springframework.jdbc.support.incrementer.DataFieldMaxValueIncrementer;
++import org.springframework.util.Assert;
+ 
+ import static org.springframework.data.mongodb.core.query.Criteria.where;
+ import static org.springframework.data.mongodb.core.query.Query.query;
+@@ -37,15 +39,20 @@
+ /**
+  * @author Mahmoud Ben Hassine
+  * @author Yanming Zhou
++ * @author Myeongha Shin
+  * @since 5.2.0
+  */
+-public class MongoStepExecutionDao implements StepExecutionDao {
++public class MongoStepExecutionDao extends AbstractMongoBatchMetadataDao implements StepExecutionDao {
+ 
+-	private static final String STEP_EXECUTIONS_COLLECTION_NAME = "BATCH_STEP_EXECUTION";
++	private static final String STEP_EXECUTIONS_COLLECTION_NAME = "STEP_EXECUTION";
+ 
+-	private static final String STEP_EXECUTIONS_SEQUENCE_NAME = "BATCH_STEP_EXECUTION_SEQ";
++	private static final String STEP_EXECUTIONS_SEQUENCE_NAME = "STEP_EXECUTION_SEQ";
+ 
+-	private static final String JOB_EXECUTIONS_COLLECTION_NAME = "BATCH_JOB_EXECUTION";
++	private static final String JOB_EXECUTIONS_COLLECTION_NAME = "JOB_EXECUTION";
++
++	private String stepExecutionCollectionName;
++
++	private String jobExecutionCollectionName;
+ 
+ 	private final StepExecutionConverter stepExecutionConverter = new StepExecutionConverter();
+ 
+@@ -57,12 +64,21 @@ public class MongoStepExecutionDao implements StepExecutionDao {
+ 
+ 	MongoJobExecutionDao jobExecutionDao;
+ 
++	private boolean useDefaultStepExecutionIncrementer = true;
++
+ 	public MongoStepExecutionDao(MongoOperations mongoOperations) {
++		Assert.notNull(mongoOperations, "mongoOperations must not be null.");
+ 		this.mongoOperations = mongoOperations;
+-		this.stepExecutionIncrementer = new MongoSequenceIncrementer(mongoOperations, STEP_EXECUTIONS_SEQUENCE_NAME);
++		setCollectionPrefix(getCollectionPrefix());
++	}
++
++	public MongoStepExecutionDao(MongoOperations mongoOperations, String collectionPrefix) {
++		this(mongoOperations);
++		setCollectionPrefix(collectionPrefix);
+ 	}
+ 
+ 	public void setStepExecutionIncrementer(DataFieldMaxValueIncrementer stepExecutionIncrementer) {
++		this.useDefaultStepExecutionIncrementer = false;
+ 		this.stepExecutionIncrementer = stepExecutionIncrementer;
+ 	}
+ 
+@@ -70,13 +86,24 @@ public void setJobExecutionDao(MongoJobExecutionDao jobExecutionDao) {
+ 		this.jobExecutionDao = jobExecutionDao;
+ 	}
+ 
++	@Override
++	public void setCollectionPrefix(String collectionPrefix) {
++		super.setCollectionPrefix(collectionPrefix);
++		this.stepExecutionCollectionName = getCollectionPrefix() + STEP_EXECUTIONS_COLLECTION_NAME;
++		this.jobExecutionCollectionName = getCollectionPrefix() + JOB_EXECUTIONS_COLLECTION_NAME;
++		if (this.useDefaultStepExecutionIncrementer) {
++			this.stepExecutionIncrementer = new MongoSequenceIncrementer(this.mongoOperations,
++					STEP_EXECUTIONS_SEQUENCE_NAME, getCollectionPrefix());
++		}
++	}
++
+ 	public StepExecution createStepExecution(String stepName, JobExecution jobExecution) {
+ 		long id = stepExecutionIncrementer.nextLongValue();
+ 
+ 		StepExecution stepExecution = new StepExecution(id, stepName, jobExecution);
+ 		org.springframework.batch.core.repository.persistence.StepExecution stepExecutionToSave = this.stepExecutionConverter
+ 			.fromStepExecution(stepExecution);
+-		this.mongoOperations.insert(stepExecutionToSave, STEP_EXECUTIONS_COLLECTION_NAME);
++		this.mongoOperations.insert(stepExecutionToSave, stepExecutionCollectionName);
+ 
+ 		return stepExecution;
+ 	}
+@@ -86,7 +113,7 @@ public void updateStepExecution(StepExecution stepExecution) {
+ 		Query query = query(where("stepExecutionId").is(stepExecution.getId()));
+ 		org.springframework.batch.core.repository.persistence.StepExecution stepExecutionToUpdate = this.stepExecutionConverter
+ 			.fromStepExecution(stepExecution);
+-		this.mongoOperations.findAndReplace(query, stepExecutionToUpdate, STEP_EXECUTIONS_COLLECTION_NAME);
++		this.mongoOperations.findAndReplace(query, stepExecutionToUpdate, this.stepExecutionCollectionName);
+ 	}
+ 
+ 	@Nullable
+@@ -95,7 +122,7 @@ public StepExecution getStepExecution(long stepExecutionId) {
+ 		Query query = query(where("stepExecutionId").is(stepExecutionId));
+ 		org.springframework.batch.core.repository.persistence.StepExecution stepExecution = this.mongoOperations
+ 			.findOne(query, org.springframework.batch.core.repository.persistence.StepExecution.class,
+-					STEP_EXECUTIONS_COLLECTION_NAME);
++					this.stepExecutionCollectionName);
+ 		return stepExecution != null ? this.stepExecutionConverter.toStepExecution(stepExecution,
+ 				jobExecutionDao.getJobExecution(stepExecution.getJobExecutionId())) : null;
+ 	}
+@@ -106,7 +133,7 @@ public StepExecution getStepExecution(JobExecution jobExecution, long stepExecut
+ 		Query query = query(where("stepExecutionId").is(stepExecutionId));
+ 		org.springframework.batch.core.repository.persistence.StepExecution stepExecution = this.mongoOperations
+ 			.findOne(query, org.springframework.batch.core.repository.persistence.StepExecution.class,
+-					STEP_EXECUTIONS_COLLECTION_NAME);
++					stepExecutionCollectionName);
+ 		return stepExecution != null ? this.stepExecutionConverter.toStepExecution(stepExecution, jobExecution) : null;
+ 	}
+ 
+@@ -118,12 +145,12 @@ public StepExecution getLastStepExecution(JobInstance jobInstance, String stepNa
+ 		Query query = query(where("jobInstanceId").is(jobInstance.getId()));
+ 		List<org.springframework.batch.core.repository.persistence.JobExecution> jobExecutions = this.mongoOperations
+ 			.find(query, org.springframework.batch.core.repository.persistence.JobExecution.class,
+-					JOB_EXECUTIONS_COLLECTION_NAME);
++					jobExecutionCollectionName);
+ 		List<org.springframework.batch.core.repository.persistence.StepExecution> stepExecutions = this.mongoOperations
+ 			.find(query(where("jobExecutionId").in(jobExecutions.stream()
+ 				.map(org.springframework.batch.core.repository.persistence.JobExecution::getJobExecutionId)
+ 				.toList())), org.springframework.batch.core.repository.persistence.StepExecution.class,
+-					STEP_EXECUTIONS_COLLECTION_NAME);
++					stepExecutionCollectionName);
+ 		// sort step executions by creation date then id (see contract) and return the
+ 		// last one
+ 		Optional<org.springframework.batch.core.repository.persistence.StepExecution> lastStepExecution = stepExecutions
+@@ -157,7 +184,7 @@ public List<StepExecution> getStepExecutions(JobExecution jobExecution) {
+ 		Query query = query(where("jobExecutionId").is(jobExecution.getId()));
+ 		return this.mongoOperations
+ 			.find(query, org.springframework.batch.core.repository.persistence.StepExecution.class,
+-					STEP_EXECUTIONS_COLLECTION_NAME)
++					stepExecutionCollectionName)
+ 			.stream()
+ 			.map(stepExecution -> this.stepExecutionConverter.toStepExecution(stepExecution, jobExecution))
+ 			.toList();
+@@ -168,7 +195,7 @@ public long countStepExecutions(JobInstance jobInstance, String stepName) {
+ 		Query query = query(where("jobInstanceId").is(jobInstance.getId()));
+ 		List<org.springframework.batch.core.repository.persistence.JobExecution> jobExecutions = this.mongoOperations
+ 			.find(query, org.springframework.batch.core.repository.persistence.JobExecution.class,
+-					JOB_EXECUTIONS_COLLECTION_NAME);
++					jobExecutionCollectionName);
+ 		return this.mongoOperations.count(
+ 				query(where("jobExecutionId")
+ 					.in(jobExecutions.stream()
+@@ -176,14 +203,13 @@ public long countStepExecutions(JobInstance jobInstance, String stepName) {
+ 						.toList())
+ 					.and("name")
+ 					.is(stepName)),
+-				org.springframework.batch.core.repository.persistence.StepExecution.class,
+-				STEP_EXECUTIONS_COLLECTION_NAME);
++				org.springframework.batch.core.repository.persistence.StepExecution.class, stepExecutionCollectionName);
+ 	}
+ 
+ 	@Override
+ 	public void deleteStepExecution(StepExecution stepExecution) {
+ 		this.mongoOperations.remove(query(where("stepExecutionId").is(stepExecution.getId())),
+-				STEP_EXECUTIONS_COLLECTION_NAME);
++				stepExecutionCollectionName);
+ 	}
+ 
+ }
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/MongoJobExplorerFactoryBean.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/MongoJobExplorerFactoryBean.java
+index 13997a0fd7..f2cefee9f8 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/MongoJobExplorerFactoryBean.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/explore/support/MongoJobExplorerFactoryBean.java
+@@ -15,6 +15,7 @@
+  */
+ package org.springframework.batch.core.repository.explore.support;
+ 
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.batch.core.repository.dao.ExecutionContextDao;
+ import org.springframework.batch.core.repository.dao.JobExecutionDao;
+ import org.springframework.batch.core.repository.dao.JobInstanceDao;
+@@ -38,6 +39,7 @@
+  * "batch.version")</strong>
+  *
+  * @author Mahmoud Ben Hassine
++ * @author Myeongha Shin
+  * @since 5.2.0
+  * @deprecated since 6.0 in favor of {@link MongoJobRepositoryFactoryBean}. Scheduled for
+  * removal in 6.2 or later.
+@@ -47,28 +49,43 @@ public class MongoJobExplorerFactoryBean extends AbstractJobExplorerFactoryBean
+ 
+ 	private MongoOperations mongoOperations;
+ 
++	private String collectionPrefix = AbstractMongoBatchMetadataDao.DEFAULT_COLLECTION_PREFIX;
++
+ 	public void setMongoOperations(MongoOperations mongoOperations) {
+ 		this.mongoOperations = mongoOperations;
+ 	}
+ 
++	public void setCollectionPrefix(String collectionPrefix) {
++		Assert.notNull(collectionPrefix, "Collection prefix must not be null.");
++		this.collectionPrefix = collectionPrefix;
++	}
++
+ 	@Override
+ 	protected JobInstanceDao createJobInstanceDao() {
+-		return new MongoJobInstanceDao(this.mongoOperations);
++		MongoJobInstanceDao jobInstanceDao = new MongoJobInstanceDao(this.mongoOperations);
++		jobInstanceDao.setCollectionPrefix(this.collectionPrefix);
++		return jobInstanceDao;
+ 	}
+ 
+ 	@Override
+ 	protected JobExecutionDao createJobExecutionDao() {
+-		return new MongoJobExecutionDao(this.mongoOperations);
++		MongoJobExecutionDao jobExecutionDao = new MongoJobExecutionDao(this.mongoOperations);
++		jobExecutionDao.setCollectionPrefix(this.collectionPrefix);
++		return jobExecutionDao;
+ 	}
+ 
+ 	@Override
+ 	protected StepExecutionDao createStepExecutionDao() {
+-		return new MongoStepExecutionDao(this.mongoOperations);
++		MongoStepExecutionDao stepExecutionDao = new MongoStepExecutionDao(this.mongoOperations);
++		stepExecutionDao.setCollectionPrefix(this.collectionPrefix);
++		return stepExecutionDao;
+ 	}
+ 
+ 	@Override
+ 	protected ExecutionContextDao createExecutionContextDao() {
+-		return new MongoExecutionContextDao(this.mongoOperations);
++		MongoExecutionContextDao executionContextDao = new MongoExecutionContextDao(this.mongoOperations);
++		executionContextDao.setCollectionPrefix(this.collectionPrefix);
++		return executionContextDao;
+ 	}
+ 
+ 	@Override
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/support/MongoJobRepositoryFactoryBean.java b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/support/MongoJobRepositoryFactoryBean.java
+index 75e309f70b..312cbcc55e 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/repository/support/MongoJobRepositoryFactoryBean.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/repository/support/MongoJobRepositoryFactoryBean.java
+@@ -17,6 +17,7 @@
+ 
+ import org.jspecify.annotations.Nullable;
+ 
++import org.springframework.batch.core.repository.dao.AbstractMongoBatchMetadataDao;
+ import org.springframework.batch.core.repository.dao.mongodb.MongoExecutionContextDao;
+ import org.springframework.batch.core.repository.dao.mongodb.MongoJobExecutionDao;
+ import org.springframework.batch.core.repository.dao.mongodb.MongoJobInstanceDao;
+@@ -37,6 +38,7 @@
+  * "batch.version")</strong>
+  *
+  * @author Mahmoud Ben Hassine
++ * @author Myeongha Shin
+  * @since 5.2.0
+  */
+ public class MongoJobRepositoryFactoryBean extends AbstractJobRepositoryFactoryBean implements InitializingBean {
+@@ -49,6 +51,8 @@ public class MongoJobRepositoryFactoryBean extends AbstractJobRepositoryFactoryB
+ 
+ 	private @Nullable DataFieldMaxValueIncrementer stepExecutionIncrementer;
+ 
++	private String collectionPrefix = AbstractMongoBatchMetadataDao.DEFAULT_COLLECTION_PREFIX;
++
+ 	public void setMongoOperations(MongoOperations mongoOperations) {
+ 		this.mongoOperations = mongoOperations;
+ 	}
+@@ -65,6 +69,11 @@ public void setStepExecutionIncrementer(DataFieldMaxValueIncrementer stepExecuti
+ 		this.stepExecutionIncrementer = stepExecutionIncrementer;
+ 	}
+ 
++	public void setCollectionPrefix(String collectionPrefix) {
++		Assert.notNull(collectionPrefix, "Collection prefix must not be null.");
++		this.collectionPrefix = collectionPrefix;
++	}
++
+ 	@Override
+ 	protected Object getTarget() throws Exception {
+ 		MongoJobInstanceDao jobInstanceDao = createJobInstanceDao();
+@@ -79,6 +88,7 @@ protected Object getTarget() throws Exception {
+ 	@Override
+ 	protected MongoJobInstanceDao createJobInstanceDao() {
+ 		MongoJobInstanceDao mongoJobInstanceDao = new MongoJobInstanceDao(this.mongoOperations);
++		mongoJobInstanceDao.setCollectionPrefix(this.collectionPrefix);
+ 		mongoJobInstanceDao.setJobKeyGenerator(this.jobKeyGenerator);
+ 		mongoJobInstanceDao.setJobInstanceIncrementer(this.jobInstanceIncrementer);
+ 		return mongoJobInstanceDao;
+@@ -87,6 +97,7 @@ protected MongoJobInstanceDao createJobInstanceDao() {
+ 	@Override
+ 	protected MongoJobExecutionDao createJobExecutionDao() {
+ 		MongoJobExecutionDao mongoJobExecutionDao = new MongoJobExecutionDao(this.mongoOperations);
++		mongoJobExecutionDao.setCollectionPrefix(this.collectionPrefix);
+ 		mongoJobExecutionDao.setJobExecutionIncrementer(this.jobExecutionIncrementer);
+ 		return mongoJobExecutionDao;
+ 	}
+@@ -94,13 +105,16 @@ protected MongoJobExecutionDao createJobExecutionDao() {
+ 	@Override
+ 	protected MongoStepExecutionDao createStepExecutionDao() {
+ 		MongoStepExecutionDao mongoStepExecutionDao = new MongoStepExecutionDao(this.mongoOperations);
++		mongoStepExecutionDao.setCollectionPrefix(this.collectionPrefix);
+ 		mongoStepExecutionDao.setStepExecutionIncrementer(this.stepExecutionIncrementer);
+ 		return mongoStepExecutionDao;
+ 	}
+ 
+ 	@Override
+ 	protected MongoExecutionContextDao createExecutionContextDao() {
+-		return new MongoExecutionContextDao(this.mongoOperations);
++		MongoExecutionContextDao executionContextDao = new MongoExecutionContextDao(this.mongoOperations);
++		executionContextD
+
+[Warning: Diff truncated at 50000 characters]

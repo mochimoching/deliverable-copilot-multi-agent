@@ -1,0 +1,159 @@
+Issue #5254: Deprecate Derby support since Apache Derby is retired
+Reference: Commit dc479959701d (2026-09-09T11:08:22Z)
+URL: https://github.com/spring-projects/spring-batch/commit/dc479959701d468f837c8ce4990db9c273bd01eb
+
+--- Diff ---
+diff --git a/spring-batch-docs/modules/ROOT/pages/job/configuring-repository.adoc b/spring-batch-docs/modules/ROOT/pages/job/configuring-repository.adoc
+index 881e27b163..13d791c037 100644
+--- a/spring-batch-docs/modules/ROOT/pages/job/configuring-repository.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/job/configuring-repository.adoc
+@@ -270,6 +270,10 @@ may be able to use one of the supported types, if the SQL variant is close enoug
+ this, you can use the raw `JdbcJobRepositoryFactoryBean` instead of the namespace shortcut and
+ use it to set the database type to the closest match.
+ 
++WARNING: The `derby` database type is deprecated as of Spring Batch 6.1.0 and will be
++removed in version 7.0.0. If you are currently running the job repository on Apache
++Derby, you should plan a migration to another supported database platform.
++
+ [tabs]
+ ====
+ Java::
+diff --git a/spring-batch-docs/modules/ROOT/pages/readers-and-writers/database.adoc b/spring-batch-docs/modules/ROOT/pages/readers-and-writers/database.adoc
+index a962357913..63553909b7 100644
+--- a/spring-batch-docs/modules/ROOT/pages/readers-and-writers/database.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/readers-and-writers/database.adoc
+@@ -469,6 +469,9 @@ that auto-detects the database that is being used and determine the appropriate
+ `PagingQueryProvider` implementation. This simplifies the configuration and is the
+ recommended best practice.
+ 
++WARNING: `DerbyPagingQueryProvider` is deprecated as of Spring Batch 6.1.0 and will be
++removed in version 7.0.0, along with the rest of the Apache Derby support.
++
+ The `SqlPagingQueryProviderFactoryBean` requires that you specify a `select` clause and a
+ `from` clause. You can also provide an optional `where` clause. These clauses and the
+ required `sortKey` are used to build an SQL statement.
+diff --git a/spring-batch-docs/modules/ROOT/pages/schema-appendix.adoc b/spring-batch-docs/modules/ROOT/pages/schema-appendix.adoc
+index dd232bdbdb..59080025a7 100644
+--- a/spring-batch-docs/modules/ROOT/pages/schema-appendix.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/schema-appendix.adoc
+@@ -34,6 +34,10 @@ modified with additional indexes and constraints, as desired. The file names are
+ form `schema-\*.sql`, where `*` is the short name of the target database platform.
+ The scripts are in the package `org.springframework.batch.core`.
+ 
++WARNING: Support for Apache Derby is deprecated as of Spring Batch 6.1.0 and will be
++removed in version 7.0.0. The `schema-derby.sql` and `schema-drop-derby.sql` scripts, as
++well as the Derby migration scripts, will be removed at the same time.
++
+ [[migrationDDLScripts]]
+ === Migration DDL Scripts
+ 
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/builder/JdbcPagingItemReaderBuilder.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/builder/JdbcPagingItemReaderBuilder.java
+index e3102e90a4..f7095c0aa0 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/builder/JdbcPagingItemReaderBuilder.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/builder/JdbcPagingItemReaderBuilder.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2017-2025 the original author or authors.
++ * Copyright 2017-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -344,6 +344,7 @@ public JdbcPagingItemReader<T> build() throws Exception {
+ 		return reader;
+ 	}
+ 
++	@SuppressWarnings("removal") // for the deprecated Derby support
+ 	protected PagingQueryProvider determineQueryProvider(DataSource dataSource) {
+ 		Assert.hasLength(this.selectClause, "selectClause is required when not providing a PagingQueryProvider");
+ 		Assert.hasLength(this.fromClause, "fromClause is required when not providing a PagingQueryProvider");
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/DefaultDataFieldMaxValueIncrementerFactory.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/DefaultDataFieldMaxValueIncrementerFactory.java
+index dd089ab109..c53f92dfd1 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/DefaultDataFieldMaxValueIncrementerFactory.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/DefaultDataFieldMaxValueIncrementerFactory.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2023 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -84,6 +84,7 @@ public DefaultDataFieldMaxValueIncrementerFactory(DataSource dataSource) {
+ 	}
+ 
+ 	@Override
++	@SuppressWarnings("removal") // for the deprecated Derby support
+ 	public DataFieldMaxValueIncrementer getIncrementer(String incrementerType, String incrementerName) {
+ 		DatabaseType databaseType = DatabaseType.valueOf(incrementerType.toUpperCase());
+ 
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/DerbyPagingQueryProvider.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/DerbyPagingQueryProvider.java
+index cbbb9ecece..7a43821ae2 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/DerbyPagingQueryProvider.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/DerbyPagingQueryProvider.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2024 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -27,7 +27,9 @@
+  * @author Michael Minella
+  * @author Henning Pöttker
+  * @since 2.0
++ * @deprecated since 6.1.0 with no replacement. Scheduled for removal in 7.0.0.
+  */
++@Deprecated(since = "6.1.0", forRemoval = true)
+ public class DerbyPagingQueryProvider extends AbstractSqlPagingQueryProvider {
+ 
+ 	@Override
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/SqlPagingQueryProviderFactoryBean.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/SqlPagingQueryProviderFactoryBean.java
+index eb74523eb3..acb78a4f37 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/SqlPagingQueryProviderFactoryBean.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/support/SqlPagingQueryProviderFactoryBean.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2023 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -55,6 +55,7 @@
+  * @author Michael Minella
+  * @author Mahmoud Ben Hassine
+  */
++@SuppressWarnings("removal") // for the deprecated Derby support
+ public class SqlPagingQueryProviderFactoryBean implements FactoryBean<PagingQueryProvider> {
+ 
+ 	private @Nullable DataSource dataSource;
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/support/DatabaseType.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/support/DatabaseType.java
+index 6ab1b97c3d..ecc5048969 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/support/DatabaseType.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/support/DatabaseType.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -41,9 +41,16 @@
+  */
+ public enum DatabaseType {
+ 
+-	DERBY("Apache Derby"), DB2("DB2"), DB2VSE("DB2VSE"), DB2ZOS("DB2ZOS"), DB2AS400("DB2AS400"),
+-	HSQL("HSQL Database Engine"), SQLSERVER("Microsoft SQL Server"), MYSQL("MySQL"), ORACLE("Oracle"),
+-	POSTGRES("PostgreSQL"), SYBASE("Sybase"), H2("H2"), SQLITE("SQLite"), HANA("HDB"), MARIADB("MariaDB");
++	/**
++	 * Apache Derby.
++	 * @deprecated since 6.1.0 with no replacement. Scheduled for removal in 7.0.0.
++	 */
++	@Deprecated(since = "6.1.0", forRemoval = true)
++	DERBY("Apache Derby"),
++
++	DB2("DB2"), DB2VSE("DB2VSE"), DB2ZOS("DB2ZOS"), DB2AS400("DB2AS400"), HSQL("HSQL Database Engine"),
++	SQLSERVER("Microsoft SQL Server"), MYSQL("MySQL"), ORACLE("Oracle"), POSTGRES("PostgreSQL"), SYBASE("Sybase"),
++	H2("H2"), SQLITE("SQLite"), HANA("HDB"), MARIADB("MariaDB");
+ 
+ 	private static final Map<String, DatabaseType> DATABASE_TYPES = Arrays.stream(DatabaseType.values())
+ 		.collect(Collectors.toMap(DatabaseType::getProductName, Function.identity()));
+

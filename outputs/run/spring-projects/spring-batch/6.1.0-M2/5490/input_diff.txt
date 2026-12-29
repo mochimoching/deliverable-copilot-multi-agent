@@ -1,0 +1,263 @@
+Issue #5490: `ChunkOrientedStep` does not re-invoke the `ItemProcessor` during chunk scanning, unlike `FaultTolerantChunkProcessor`
+Reference: PR #260 (2026-08-25T12:33:51Z)
+URL: https://github.com/spring-projects/spring-batch/pull/260
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/jsr/configuration/xml/FlowParser.java b/spring-batch-core/src/main/java/org/springframework/batch/core/jsr/configuration/xml/FlowParser.java
+index fc97db05f1..36264ad13c 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/jsr/configuration/xml/FlowParser.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/jsr/configuration/xml/FlowParser.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2013 the original author or authors.
++ * Copyright 2013-2014 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -147,12 +147,6 @@ public static Collection<BeanDefinition> getNextElements(ParserContext parserCon
+ 
+ 		Collection<BeanDefinition> list = new ArrayList<BeanDefinition>();
+ 
+-		String shortNextAttribute = element.getAttribute(NEXT_ATTRIBUTE);
+-		boolean hasNextAttribute = StringUtils.hasText(shortNextAttribute);
+-		if (hasNextAttribute) {
+-			list.add(getStateTransitionReference(parserContext, stateDef, null, shortNextAttribute));
+-		}
+-
+ 		boolean transitionElementExists = false;
+ 		List<Element> childElements = DomUtils.getChildElements(element);
+ 		for(Element childElement : childElements) {
+@@ -162,6 +156,9 @@ public static Collection<BeanDefinition> getNextElements(ParserContext parserCon
+ 			}
+ 		}
+ 
++		String shortNextAttribute = element.getAttribute(NEXT_ATTRIBUTE);
++		boolean hasNextAttribute = StringUtils.hasText(shortNextAttribute);
++
+ 		if (!transitionElementExists) {
+ 			list.addAll(createTransition(FlowExecutionStatus.FAILED, FlowExecutionStatus.FAILED.getName(), null, null,
+ 					stateDef, parserContext, false));
+@@ -173,6 +170,10 @@ public static Collection<BeanDefinition> getNextElements(ParserContext parserCon
+ 			}
+ 		}
+ 
++		if (hasNextAttribute) {
++			list.add(getStateTransitionReference(parserContext, stateDef, null, shortNextAttribute));
++		}
++
+ 		return list;
+ 	}
+ 
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/jsr/launch/JsrJobOperator.java b/spring-batch-core/src/main/java/org/springframework/batch/core/jsr/launch/JsrJobOperator.java
+index b3590231a7..5978579816 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/jsr/launch/JsrJobOperator.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/jsr/launch/JsrJobOperator.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2013 the original author or authors.
++ * Copyright 2013-2014 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -447,7 +447,7 @@ public long restart(long executionId, Properties params)
+ 			}
+ 		}
+ 
+-		String jobName = previousJobExecution.getJobInstance().getJobName();
++		final String jobName = previousJobExecution.getJobInstance().getJobName();
+ 
+ 		Properties jobRestartProperties = getJobRestartProperties(params, previousJobExecution);
+ 
+@@ -477,12 +477,6 @@ public long restart(long executionId, Properties params)
+ 			throw new JobRestartException(e);
+ 		}
+ 
+-		final Job job = batchContext.getBean(Job.class);
+-
+-		if(!job.isRestartable()) {
+-			throw new JobRestartException("Job " + jobName + " is not restartable");
+-		}
+-
+ 		final org.springframework.batch.core.JobExecution jobExecution;
+ 
+ 		try {
+@@ -506,6 +500,11 @@ public void run() {
+ 						factoryBean = (JobContextFactoryBean) batchContext.getBean("&" + JSR_JOB_CONTEXT_BEAN_NAME);
+ 						factoryBean.setJobExecution(jobExecution);
+ 						final Job job = batchContext.getBean(Job.class);
++
++						if(!job.isRestartable()) {
++							throw new JobRestartException("Job " + jobName + " is not restartable");
++						}
++
+ 						semaphore.release();
+ 						// Initialization of the JobExecution for job level dependencies
+ 						jobRegistry.register(job, jobExecution);
+@@ -537,7 +536,10 @@ public void run() {
+ 			if (jobExecution.getExitStatus().equals(ExitStatus.UNKNOWN)) {
+ 				jobExecution.setExitStatus(ExitStatus.FAILED.addExitDescription(e));
+ 			}
++
+ 			jobRepository.update(jobExecution);
++
++			throw new JobRestartException(e);
+ 		} finally {
+ 			batchContext.close();
+ 		}
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/jsr/configuration/xml/FlowParserTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/jsr/configuration/xml/FlowParserTests.java
+index fb64159214..c14b81785b 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/jsr/configuration/xml/FlowParserTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/jsr/configuration/xml/FlowParserTests.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2013 the original author or authors.
++ * Copyright 2013-2014 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -16,13 +16,18 @@
+ package org.springframework.batch.core.jsr.configuration.xml;
+ 
+ import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
+ import static org.springframework.batch.core.jsr.JsrTestUtils.restartJob;
+ import static org.springframework.batch.core.jsr.JsrTestUtils.runJob;
+ 
++import java.util.List;
+ import java.util.Properties;
+ 
+ import javax.batch.api.AbstractBatchlet;
++import javax.batch.operations.JobOperator;
++import javax.batch.runtime.BatchRuntime;
+ import javax.batch.runtime.JobExecution;
++import javax.batch.runtime.StepExecution;
+ import javax.batch.runtime.context.StepContext;
+ import javax.inject.Inject;
+ 
+@@ -38,7 +43,6 @@
+  * @since 3.0
+  */
+ public class FlowParserTests {
+-
+ 	@Test
+ 	public void testDuplicateTransitionPatternsAllowed() throws Exception {
+ 		JobExecution stoppedExecution = runJob("FlowParserTests-context", new Properties(), 10000l);
+@@ -48,6 +52,18 @@ public void testDuplicateTransitionPatternsAllowed() throws Exception {
+ 		assertEquals(ExitStatus.COMPLETED.getExitCode(), endedExecution.getExitStatus());
+ 	}
+ 
++	@Test
++	public void testWildcardAddedLastWhenUsedWithNextAttrAndNoTransitionElements() throws Exception {
++		JobExecution jobExecution = runJob("FlowParserTestsWildcardAndNextAttrJob", new Properties(), 1000l);
++		assertEquals(ExitStatus.FAILED.getExitCode(), jobExecution.getExitStatus());
++
++		JobOperator jobOperator = BatchRuntime.getJobOperator();
++		List<StepExecution> stepExecutions = jobOperator.getStepExecutions(jobExecution.getExecutionId());
++		assertEquals(1, stepExecutions.size());
++		StepExecution failedStep = stepExecutions.get(0);
++		assertTrue("step1".equals(failedStep.getStepName()));
++	}
++
+ 	public static class TestBatchlet extends AbstractBatchlet {
+ 		private static int CNT;
+ 
+@@ -66,4 +82,11 @@ public String process() throws Exception {
+ 			return exitCode;
+ 		}
+ 	}
++
++	public static class FailingTestBatchlet extends AbstractBatchlet {
++		@Override
++		public String process() throws Exception {
++			throw new RuntimeException("blah");
++		}
++	}
+ }
+diff --git a/spring-batch-core/src/test/java/org/springframework/batch/core/jsr/launch/JsrJobOperatorTests.java b/spring-batch-core/src/test/java/org/springframework/batch/core/jsr/launch/JsrJobOperatorTests.java
+index fcb7838c13..32f2ef7883 100644
+--- a/spring-batch-core/src/test/java/org/springframework/batch/core/jsr/launch/JsrJobOperatorTests.java
++++ b/spring-batch-core/src/test/java/org/springframework/batch/core/jsr/launch/JsrJobOperatorTests.java
+@@ -32,6 +32,7 @@
+ import java.util.Properties;
+ import java.util.Set;
+ 
++import javax.batch.api.AbstractBatchlet;
+ import javax.batch.api.Batchlet;
+ import javax.batch.operations.JobExecutionIsRunningException;
+ import javax.batch.operations.JobOperator;
+@@ -424,6 +425,14 @@ public void testRestartRoseyScenario() throws Exception {
+ 		assertEquals(BatchStatus.COMPLETED, execution.getBatchStatus());
+ 	}
+ 
++	@Test(expected = JobRestartException.class)
++	public void testNonRestartableJob() throws Exception {
++		javax.batch.runtime.JobExecution jobExecutionStart = runJob("jsrJobOperatorTestNonRestartableJob", new Properties(), TIMEOUT);
++		assertEquals(BatchStatus.FAILED, jobExecutionStart.getBatchStatus());
++
++		restartJob(jobExecutionStart.getExecutionId(), null, TIMEOUT);
++	}
++
+ 	@Test(expected = JobRestartException.class)
+ 	public void testRestartAbandoned() throws Exception {
+ 		jsrJobOperator = BatchRuntime.getJobOperator();
+@@ -534,4 +543,11 @@ public void stop() throws Exception {
+ 			stopped = true;
+ 		}
+ 	}
++
++	public static class FailingBatchlet extends AbstractBatchlet {
++		@Override
++		public String process() throws Exception {
++			throw new RuntimeException("blah");
++		}
++	}
+ }
+diff --git a/spring-batch-core/src/test/resources/META-INF/batch-jobs/FlowParserTests-context.xml b/spring-batch-core/src/test/resources/META-INF/batch-jobs/FlowParserTests-context.xml
+index 13125eab61..69afbd0633 100644
+--- a/spring-batch-core/src/test/resources/META-INF/batch-jobs/FlowParserTests-context.xml
++++ b/spring-batch-core/src/test/resources/META-INF/batch-jobs/FlowParserTests-context.xml
+@@ -2,7 +2,6 @@
+ 
+ <beans xmlns="http://www.springframework.org/schema/beans"
+ 	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+-	xmlns:p="http://www.springframework.org/schema/p"
+ 	xsi:schemaLocation="http://www.springframework.org/schema/beans http://www.springframework.org/schema/beans/spring-beans.xsd
+ 						http://xmlns.jcp.org/xml/ns/javaee http://xmlns.jcp.org/xml/ns/javaee/jobXML_1_0.xsd">
+ 	<job id="job" xmlns="http://xmlns.jcp.org/xml/ns/javaee" version="1.0">
+diff --git a/spring-batch-core/src/test/resources/META-INF/batch-jobs/FlowParserTestsWildcardAndNextAttrJob.xml b/spring-batch-core/src/test/resources/META-INF/batch-jobs/FlowParserTestsWildcardAndNextAttrJob.xml
+new file mode 100644
+index 0000000000..4897954188
+--- /dev/null
++++ b/spring-batch-core/src/test/resources/META-INF/batch-jobs/FlowParserTestsWildcardAndNextAttrJob.xml
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="UTF-8"?>
++
++<beans xmlns="http://www.springframework.org/schema/beans"
++	   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
++	   xsi:schemaLocation="http://www.springframework.org/schema/beans http://www.springframework.org/schema/beans/spring-beans.xsd
++						http://xmlns.jcp.org/xml/ns/javaee http://xmlns.jcp.org/xml/ns/javaee/jobXML_1_0.xsd">
++	<job id="job" xmlns="http://xmlns.jcp.org/xml/ns/javaee" version="1.0">
++		<step id="step1" next="step2">
++			<batchlet ref="testBatchlet"/>
++		</step>
++		<step id="step2">
++			<batchlet ref="testBatchlet"/>
++		</step>
++	</job>
++
++	<bean id="testBatchlet" class="org.springframework.batch.core.jsr.configuration.xml.FlowParserTests$FailingTestBatchlet" scope="step"/>
++</beans>
+diff --git a/spring-batch-core/src/test/resources/META-INF/batch-jobs/jsrJobOperatorTestNonRestartableJob.xml b/spring-batch-core/src/test/resources/META-INF/batch-jobs/jsrJobOperatorTestNonRestartableJob.xml
+new file mode 100644
+index 0000000000..63b2fa0cd1
+--- /dev/null
++++ b/spring-batch-core/src/test/resources/META-INF/batch-jobs/jsrJobOperatorTestNonRestartableJob.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="UTF-8"?>
++
++<job id="nonRestartableJob" xmlns="http://xmlns.jcp.org/xml/ns/javaee" version="1.0" restartable="false">
++	<step id="step1">
++		<batchlet ref="org.springframework.batch.core.jsr.launch.JsrJobOperatorTests$FailingBatchlet" />
++	</step>
++</job>
+

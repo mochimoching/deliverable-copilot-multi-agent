@@ -1,0 +1,70 @@
+Issue #5101: Deprecate `setEntityManagerFactory` in JPA item readers/writer
+Reference: PR #5102 (2025-11-24T03:17:47Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5102
+
+--- Diff ---
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaItemWriter.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaItemWriter.java
+index 6e74c03d85..f7576de99b 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaItemWriter.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaItemWriter.java
+@@ -49,7 +49,7 @@ public class JpaItemWriter<T> implements ItemWriter<T> {
+ 
+ 	protected static final Log logger = LogFactory.getLog(JpaItemWriter.class);
+ 
+-	private EntityManagerFactory entityManagerFactory;
++	private final EntityManagerFactory entityManagerFactory;
+ 
+ 	private boolean usePersist = false;
+ 
+@@ -65,14 +65,6 @@ public JpaItemWriter(EntityManagerFactory entityManagerFactory) {
+ 		this.entityManagerFactory = entityManagerFactory;
+ 	}
+ 
+-	/**
+-	 * Set the EntityManager to be used internally.
+-	 * @param entityManagerFactory the entityManagerFactory to set
+-	 */
+-	public void setEntityManagerFactory(EntityManagerFactory entityManagerFactory) {
+-		this.entityManagerFactory = entityManagerFactory;
+-	}
+-
+ 	/**
+ 	 * Set whether the EntityManager should perform a persist instead of a merge.
+ 	 * @param usePersist whether to use persist instead of merge.
+diff --git a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
+index a3b13c6fd9..c42cc0a89c 100644
+--- a/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
++++ b/spring-batch-infrastructure/src/main/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReader.java
+@@ -87,7 +87,7 @@
+  */
+ public class JpaPagingItemReader<T> extends AbstractPagingItemReader<T> {
+ 
+-	private EntityManagerFactory entityManagerFactory;
++	private final EntityManagerFactory entityManagerFactory;
+ 
+ 	private @Nullable EntityManager entityManager;
+ 
+@@ -113,10 +113,6 @@ public JpaPagingItemReader(EntityManagerFactory entityManagerFactory) {
+ 		this.entityManagerFactory = entityManagerFactory;
+ 	}
+ 
+-	public void setEntityManagerFactory(EntityManagerFactory entityManagerFactory) {
+-		this.entityManagerFactory = entityManagerFactory;
+-	}
+-
+ 	/**
+ 	 * The parameter values to be used for the query execution.
+ 	 * @param parameterValues the values keyed by the parameter named used in the query
+diff --git a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderNamedQueryIntegrationTests.java b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderNamedQueryIntegrationTests.java
+index d4525f3d40..f8b43c0cdd 100644
+--- a/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderNamedQueryIntegrationTests.java
++++ b/spring-batch-infrastructure/src/test/java/org/springframework/batch/infrastructure/item/database/JpaPagingItemReaderNamedQueryIntegrationTests.java
+@@ -47,7 +47,6 @@ protected AbstractPagingItemReader<Foo> getItemReader() throws Exception {
+ 		jpaNamedQueryProvider.setEntityClass(Foo.class);
+ 		jpaNamedQueryProvider.afterPropertiesSet();
+ 
+-		reader.setEntityManagerFactory(entityManagerFactory);
+ 		reader.setQueryProvider(jpaNamedQueryProvider);
+ 		reader.afterPropertiesSet();
+ 		reader.setSaveState(true);
+

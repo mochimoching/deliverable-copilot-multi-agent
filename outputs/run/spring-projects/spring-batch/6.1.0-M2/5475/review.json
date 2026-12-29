@@ -1,0 +1,47 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "should",
+      "location": "課題概要「用語の補足」の「exemplar」の項目",
+      "reason": "exemplarという語は、この補足以外に要約のどこにも出てきません。読者は何のための説明か分からず、本文との関係を探してつまずきます。",
+      "fix": "「用語の補足」からexemplarの項目を削除し、原因の「トレーシングデータを利用できるようにするデコレーターです」の文に「（例：メトリクスの値に関連するトレースの情報をひも付けるexemplar）」と補う。"
+    },
+    {
+      "severity": "should",
+      "location": "課題概要の箇条書き「ジョブのobservationの停止時に`IllegalArgumentException`がスローされ…」",
+      "reason": "observationの説明は後の「用語の補足」にあり、初出の時点では意味が分かりません。ジョブのどの時点で失敗するのかも読み取れません。",
+      "fix": "初出箇所を「ジョブのobservation（Micrometerが処理の開始から停止までを記録する単位）を停止するときに」と書き換え、直後に短い補足を入れる。"
+    },
+    {
+      "severity": "should",
+      "location": "課題概要「業務への影響」",
+      "reason": "「ドキュメントの例を参考に手動で設定している場合」だけでは、手動設定でも両方のハンドラーを登録済みの人や、トレーシングを使っていない人が、自分は対象かどうかを判断できません。",
+      "fix": "「影響を受ける」を「`ObservationRegistry`を手動で設定し、`TracingAwareMeterObservationHandler`を`TracingObservationHandler`の実装なしで登録している場合」に改める。「影響を受けない」には「トレーシング用のハンドラーを登録していない場合（トレーシングはデフォルトで無効）」を追加する。"
+    },
+    {
+      "severity": "should",
+      "location": "原因の末尾「なお、Spring Bootでは`TracingAndMeterObservationHandlerGroup.registerMembers()`が…」",
+      "reason": "Spring Bootの内部クラスの動作が1文に詰め込まれていて、なぜ問題が起きないのかを読み取りにくくなっています。この読者に必要なのは、Bootがスパンを作成するハンドラーも登録してくれるという結論です。",
+      "fix": "2文に分け、1文目を「Spring Bootの自動設定では、スパンを作成する`TracingObservationHandler`のBeanも登録されるため、この問題は起きません。」とする。内部の`TracingAndMeterObservationHandlerGroup.registerMembers()`は2文目で「この処理は〜が担っています」と触れるにとどめる。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針「修正後のコード例（抜粋）」",
+      "reason": "`meterRegistry`と`tracer`がどこから来るのかが示されていません。手動設定の読者が自分のコードに1行追加しようとしたとき、`tracer`に何を渡すのかで手が止まります。",
+      "fix": "コード例の直前に「`meterRegistry`と`tracer`は、`ObservationRegistry`のBean定義メソッドの引数として受け取るものです。`tracer`はMicrometer Tracingの`Tracer`で、スパンの作成に使います。」という補足を加える。"
+    },
+    {
+      "severity": "nit",
+      "location": "課題概要の表「登録するハンドラーによる結果の違い」の「記載なし」",
+      "reason": "「記載なし」がメーターを収集できないという意味なのか、issueに結果が書かれていないだけなのか、区別できません。",
+      "fix": "表の下の※に「『記載なし』は、issueに結果の記載がないことを示します（収集されないという意味ではありません）」という1文を追加する。"
+    },
+    {
+      "severity": "nit",
+      "location": "対応方針「issue本文とdiffの整合性」",
+      "reason": "NOTEの追加は直前の「`micrometer.adoc`の変更内容」で説明済みです。齟齬がないという確認結果も、読者の業務判断には使われません。",
+      "fix": "見出しごと削除し、必要なら「注意書き（NOTE）の追加」の項目の末尾に「（issueの修正案にはなく、PRで加えられた変更）」と付記する。"
+    }
+  ]
+}

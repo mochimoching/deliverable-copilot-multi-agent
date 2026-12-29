@@ -1,0 +1,19 @@
+Issue #5280: Inaccurate exception message when attempting to start a running job
+Reference: PR #5424 (2026-06-10T00:14:06Z)
+URL: https://github.com/spring-projects/spring-batch/pull/5424
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/launch/support/TaskExecutorJobLauncher.java b/spring-batch-core/src/main/java/org/springframework/batch/core/launch/support/TaskExecutorJobLauncher.java
+index 8d97835673..8493680326 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/launch/support/TaskExecutorJobLauncher.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/launch/support/TaskExecutorJobLauncher.java
+@@ -134,7 +134,7 @@ private JobExecution createJobExecution(Job job, JobParameters jobParameters)
+ 				for (JobExecution execution : executions) {
+ 					if (execution.isRunning()) {
+ 						throw new JobExecutionAlreadyRunningException(
+-								"A job execution for this job is already running: " + jobInstance);
++								"A job execution for this job is already running: " + execution);
+ 					}
+ 					BatchStatus status = execution.getStatus();
+ 					if (status == BatchStatus.UNKNOWN) {
+

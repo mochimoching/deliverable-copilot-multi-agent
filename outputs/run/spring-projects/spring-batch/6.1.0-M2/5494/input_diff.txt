@@ -1,0 +1,105 @@
+Issue #5494: Clarify SkipListener contract and reference docs about transaction scope
+Reference: Commit 8561ba1ee025 (2026-08-31T23:08:21Z)
+URL: https://github.com/spring-projects/spring-batch/commit/8561ba1ee02540ae79f6a18679fff7d209c35419
+
+--- Diff ---
+diff --git a/spring-batch-core/src/main/java/org/springframework/batch/core/listener/SkipListener.java b/spring-batch-core/src/main/java/org/springframework/batch/core/listener/SkipListener.java
+index 64c08b0a03..ac1d61c3cd 100644
+--- a/spring-batch-core/src/main/java/org/springframework/batch/core/listener/SkipListener.java
++++ b/spring-batch-core/src/main/java/org/springframework/batch/core/listener/SkipListener.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2025 the original author or authors.
++ * Copyright 2006-present the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -22,7 +22,18 @@
+  * implementations at the appropriate time in the step lifecycle. Implementers of this
+  * interface should not assume that any method is called immediately after an error has
+  * been encountered. Because there may be errors later on in processing the chunk, this
+- * listener is not called until just before committing.
++ * listener is not called until just before the outcome of the item, skip or step failure,
++ * is decided.
++ * <p>
++ * {@link #onSkipInRead} and {@link #onSkipInProcess} are called inside the chunk's
++ * ongoing transaction, before the rest of the chunk has been processed and written:
++ * whether that transaction ends up committed or rolled back depends on the outcome of the
++ * remaining items. {@link #onSkipInWrite} is called during a chunk scan, inside the
++ * single-item transaction used to re-attempt the faulty item, which <strong>is always
++ * rolled back</strong> right after this callback returns. <em>As a result, you should use
++ * {@code PROPAGATION_REQUIRES_NEW} for any transactional operation that is called from
++ * one of these methods</em>, consistent with {@link ChunkListener#onChunkError} and
++ * {@link ItemWriteListener#onWriteError}.
+  *
+  * @author Dave Syer
+  * @author Robert Kasanicky
+@@ -35,7 +46,8 @@ public interface SkipListener<T, S> extends StepListener {
+ 	 * Callback for a failure on read that is legal and, consequently, is not going to be
+ 	 * re-thrown. In case a transaction is rolled back and items are re-read, this
+ 	 * callback occurs repeatedly for the same cause. This happens only if read items are
+-	 * not buffered.
++	 * not buffered. Called inside the chunk's ongoing transaction, which may or may not
++	 * be rolled back depending on the outcome of the rest of the chunk.
+ 	 * @param t cause of the failure
+ 	 */
+ 	default void onSkipInRead(Throwable t) {
+@@ -43,6 +55,8 @@ default void onSkipInRead(Throwable t) {
+ 
+ 	/**
+ 	 * This item failed on write with the given exception, and a skip was called for.
++	 * Called during a chunk scan, inside the single-item transaction used to re-attempt
++	 * this item, which is rolled back right after this callback returns.
+ 	 * @param item the failed item
+ 	 * @param t the cause of the failure
+ 	 */
+@@ -51,6 +65,8 @@ default void onSkipInWrite(S item, Throwable t) {
+ 
+ 	/**
+ 	 * This item failed on processing with the given exception, and a skip was called for.
++	 * Called inside the chunk's ongoing transaction, which may or may not be rolled back
++	 * depending on the outcome of the rest of the chunk.
+ 	 * @param item the failed item
+ 	 * @param t the cause of the failure
+ 	 */
+diff --git a/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/intercepting-execution.adoc b/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/intercepting-execution.adoc
+index 285d452051..ca7028109c 100644
+--- a/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/intercepting-execution.adoc
++++ b/spring-batch-docs/modules/ROOT/pages/step/chunk-oriented-processing/intercepting-execution.adoc
+@@ -296,12 +296,27 @@ The annotations corresponding to this interface are:
+ 
+ One of the most common use cases for a `SkipListener` is to log out a skipped item, so
+ that another batch process or even human process can be used to evaluate and fix the
+-issue that leads to the skip. Because there are many cases in which the original transaction
+-may be rolled back, Spring Batch makes two guarantees:
+-
+-* The appropriate skip method (depending on when the error happened) is called only once
+-per item.
+-* The `SkipListener` is always called just before the transaction is committed. This is
+-to ensure that any transactional resources call by the listener are not rolled back by a
+-failure within the `ItemWriter`.
++issue that leads to the skip.
++
++`onSkipInWrite` is called during a
++xref:step/chunk-oriented-processing/configuring-skip.adoc#skippingWriteFailures[chunk scan],
++inside the single-item transaction used to re-attempt the faulty item. That transaction
++is always rolled back right after the callback returns, since the item is being skipped
++rather than committed. `onSkipInRead` and `onSkipInProcess`, on the other hand, are
++called inside the chunk's own ongoing transaction, before the rest of the chunk has been
++read, processed, and written. Whether that transaction is ultimately committed or rolled
++back depends on the outcome of the remaining items in the chunk.
++
++[WARNING]
++====
++Because a `SkipListener` callback can run in a transaction that ends up rolled back, any
++transactional resource used by the listener (for example, to log the skipped item to a
++database) is not guaranteed to be committed. As a result, you should use
++`PROPAGATION_REQUIRES_NEW` for any transactional operation called from a `SkipListener`
++method, the same guidance given for `ChunkListener#onChunkError` and
++`ItemWriteListener#onWriteError`.
++====
++
++Regardless of the fate of the transaction, Spring Batch guarantees that the appropriate
++skip method (depending on when the error happened) is called only once per item.
+ 
+

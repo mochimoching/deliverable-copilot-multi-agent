@@ -1,0 +1,53 @@
+{
+  "verdict": "revise",
+  "issues": [
+    {
+      "severity": "must",
+      "location": "課題概要 > 発生条件（Kotlinのコード例と直後の「デバッグ時の`JobParameter`は`type=long`と表示されており」の段落）",
+      "reason": "Javaが中心の読者には、Kotlinの`Long::class.java`がなぜプリミティブ型の`long`になるのか分かりません。見た目は`Long`なので、ラッパー型を渡しているように読めます。Javaで書いた自分のジョブでも起きるのかも判断できません。",
+      "fix": "コード例の直後に「Kotlinの`Long::class.java`は、Javaの`Long.class`ではなく`long.class`に当たる」という1文を入れる。続けて「Javaでも`addJobParameter(\"timestamp\", value, long.class)`のようにプリミティブ型の`Class`を渡すと同じ条件になり、`Long.class`を渡した場合は該当しない」と1〜2文で補足する。"
+    },
+    {
+      "severity": "must",
+      "location": "課題概要 > 業務への影響、および 対応方針 > 提供バージョン",
+      "reason": "影響の説明が起動失敗と確認方法で終わっており、該当した場合に何をすればよいかが書かれていません。修正版に上げるまでの対処と、上げた後の扱いが分からないと、読者は運用やバージョンアップの判断に使えません。",
+      "fix": "「提供バージョン」に取るべき行動を箇条書きで追加する。(1) 6.0.x系の利用者は、修正が入る予定の6.0.6以降への更新を検討する。(2) 更新までは型に`Long.class`（Kotlinでは`Long::class.javaObjectType`）を指定すれば、新しい行は`java.lang.Long`で保存される。(3) ただし、すでに`long`で保存された行は、修正版に更新するまで読み取りに失敗する。(2)と(3)はIssueに記載がないため、原因から導いた内容だと明記する。"
+    },
+    {
+      "severity": "should",
+      "location": "課題概要 > 業務への影響の3項目目（「自分の環境が該当しそうかは、」で始まる文）",
+      "reason": "「見ると判断しやすいでしょう」という遠回しな表現で、確認作業にすぐ移れません。",
+      "fix": "「`PARAMETER_TYPE`列に`long`や`int`などのプリミティブ型名があれば、該当する可能性があります」と言い切る形に変え、`SELECT DISTINCT PARAMETER_TYPE FROM BATCH_JOB_EXECUTION_PARAMS`のような確認用SQLを1つ添える。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針 > 修正箇所（5クラスの表）",
+      "reason": "クラス名とメソッド名の一覧にとどまり、`JdbcJobExecutionDao`以外の4クラスの修正が自分のバッチにどう関係するのか読み取れません。`JobParameterConverter`の「永続化用`JobParameter`の型」も、どの場面で使われるのか不明です。",
+      "fix": "表の「修正箇所」（メソッド名）列を「関係する場面」列に置き換える。たとえば`DefaultJobParametersConverter`は「`値,型名`形式の文字列でジョブパラメータを渡すとき」、`JsonJobParametersConverter`は「JSON形式で渡すとき」と書く。表の前には「DBからの読み取り以外でも、型名に`long`などを指定できるようになる」と、変更の意味を1文で入れる。"
+    },
+    {
+      "severity": "should",
+      "location": "対応方針 > Issue本文とdiffの差異",
+      "reason": "「修正範囲」の項目は、直前の「修正箇所」にある「報告された`JdbcJobExecutionDao`だけでなく」の繰り返しです。Issueとdiffの突き合わせ結果は作成者側の確認事項に近く、読者の業務判断にはあまり役立ちません。",
+      "fix": "この見出しと「修正範囲」の項目を削除する。「テスト範囲」の内容は、「修正箇所」末尾の`testDecodePrimitiveType`の文の後に「JDBC経由で保存と読み取りを往復するテストは、このdiffには含まれていません」と1文で移す。"
+    },
+    {
+      "severity": "should",
+      "location": "原因 > 「保存側」の項目（「`long.class`の場合は」で始まる文の括弧書き）",
+      "reason": "括弧内に出典と注釈が長く入り、保存側と読み取り側の対比という要点が追いにくくなっています。「指摘によるもので」という言い回しも堅めです。",
+      "fix": "括弧書きを箇条書きから外し、原因の表の後に「保存側の動作は、Issueのコメントの説明に基づきます。」という短い1文として置く。"
+    },
+    {
+      "severity": "nit",
+      "location": "課題概要 > 発生条件の「補足: `long`と`java.lang.Long`の違い」",
+      "reason": "プリミティブ型とラッパークラスの違いは、想定読者なら知っている基本知識です。必要なのは`Class`オブジェクトと`getName()`の結果が異なる点だけです。",
+      "fix": "1文目の「`long`はプリミティブ型、〜ラッパークラスです。」を削除し、`long.class`と`Long.class`は別の`Class`オブジェクトで、`getName()`の結果も異なるという説明だけを残す。"
+    },
+    {
+      "severity": "nit",
+      "location": "対応方針の冒頭段落（`ClassUtils.forName(..., null)`の説明）",
+      "reason": "第2引数の`null`が何を意味するのか説明がなく、コード例を見た読者が疑問を持ちます。",
+      "fix": "`ClassUtils.forName`の説明文の直後に「第2引数はクラスローダーで、`null`の場合はデフォルトのクラスローダーが使われます」と1文追加する。"
+    }
+  ]
+}
